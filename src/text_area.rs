@@ -8,11 +8,11 @@ use std::ops::Range;
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId,
-    Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, ScrollHandle, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgb,
-    rgba, size,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
+    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -47,8 +47,14 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Submit,
     ]
 );
+
+/// Emitted when the user sends the text with the send button or cmd-enter.
+pub struct Submitted;
+
+impl EventEmitter<Submitted> for TextArea {}
 
 /// Registers the key bindings used by [`TextArea`]. Call once at startup.
 pub fn bind_keys(cx: &mut App) {
@@ -76,6 +82,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
         KeyBinding::new("cmd-x", Cut, ctx),
+        KeyBinding::new("cmd-enter", Submit, ctx),
     ]);
 }
 
@@ -99,6 +106,8 @@ pub struct TextArea {
     last_layout: Option<Layout>,
     /// How tall the area may grow, as a fraction of the window height.
     max_height_fraction: f32,
+    /// Shows a send button and enables cmd-enter to emit [`Submitted`].
+    submittable: bool,
 }
 
 /// One painted row of text. A logical line becomes several rows when wrapped.
@@ -234,6 +243,7 @@ impl TextArea {
             autoscroll: false,
             last_layout: None,
             max_height_fraction: 0.7,
+            submittable: false,
         }
     }
 
@@ -312,6 +322,12 @@ impl TextArea {
 
     fn doc_end(&mut self, _: &DocEnd, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), window, cx);
+    }
+
+    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.submittable && self.can_submit() {
+            cx.emit(Submitted);
+        }
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
@@ -709,10 +725,80 @@ impl TextArea {
     }
 }
 
+impl TextArea {
+    /// Adds a send button; sending emits [`Submitted`].
+    pub fn set_submittable(&mut self, submittable: bool, cx: &mut Context<Self>) {
+        if self.submittable != submittable {
+            self.submittable = submittable;
+            cx.notify();
+        }
+    }
+
+    fn can_submit(&self) -> bool {
+        !self.content.trim().is_empty()
+    }
+
+    /// Removes and returns the text, leaving the area empty.
+    pub fn take_text(&mut self, window: &Window, cx: &mut Context<Self>) -> String {
+        let text = std::mem::take(&mut self.content);
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.content_changed(window, cx);
+        text
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.can_submit();
+        div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_3()
+            .px_3()
+            .pb_3()
+            .cursor(CursorStyle::Arrow)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6c7086))
+                    .child("⌘↵ to send"),
+            )
+            .child(
+                div()
+                    .id("send")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .when(enabled, |this| {
+                        this.bg(rgb(0x89b4fa))
+                            .text_color(rgb(0x1e1e2e))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0xb4befe)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit(&Submit, window, cx)),
+                            )
+                    })
+                    .when(!enabled, |this| {
+                        this.bg(rgb(0x313244)).text_color(rgb(0x6c7086))
+                    })
+                    .child("Send"),
+            )
+    }
+}
+
 impl Render for TextArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        let max_height = (window.viewport_size().height * self.max_height_fraction).max(px(160.));
+        // The footer takes part of the minimum height so the box keeps its size.
+        let min_height = if self.submittable { px(120.) } else { px(160.) };
+        let max_height = (window.viewport_size().height * self.max_height_fraction).max(min_height);
         div()
             .id("text-area")
             .key_context(KEY_CONTEXT)
@@ -737,11 +823,10 @@ impl Render for TextArea {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_action(cx.listener(Self::submit))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .relative()
             .w_full()
             .rounded_lg()
             .overflow_hidden()
@@ -757,23 +842,29 @@ impl Render for TextArea {
             .line_height(px(22.))
             .child(
                 div()
-                    .id("text-area-scroll")
-                    .track_scroll(&self.scroll_handle)
-                    .overflow_y_scroll()
-                    .min_h(px(160.))
-                    .max_h(max_height)
-                    .p(PADDING)
-                    .child(TextElement { input: cx.entity() }),
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .child(
+                        div()
+                            .id("text-area-scroll")
+                            .track_scroll(&self.scroll_handle)
+                            .overflow_y_scroll()
+                            .min_h(min_height)
+                            .max_h(max_height)
+                            .p(PADDING)
+                            .child(TextElement { input: cx.entity() }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .h_full()
+                            .w(SCROLLBAR_WIDTH)
+                            .child(Scrollbar::vertical(&self.scroll_handle, &self.scrollbar)),
+                    ),
             )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .h_full()
-                    .w(SCROLLBAR_WIDTH)
-                    .child(Scrollbar::vertical(&self.scroll_handle, &self.scrollbar)),
-            )
+            .when(self.submittable, |this| this.child(self.render_footer(cx)))
     }
 }
 
