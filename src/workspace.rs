@@ -1,5 +1,6 @@
-//! The root view: a project sidebar on the left and, in the center, the
-//! selected project's conversation with a prompt pinned below it.
+//! The root view: a sidebar listing projects and their conversations on the
+//! left and, in the center, the selected conversation with a prompt pinned
+//! below it.
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Window, div,
@@ -27,22 +28,60 @@ struct Message {
     text: SharedString,
 }
 
-struct Project {
-    name: SharedString,
+struct Conversation {
+    title: SharedString,
     messages: Vec<Message>,
     scroll_handle: ScrollHandle,
     scrollbar: ScrollbarState,
 }
 
-impl Project {
-    fn new(name: impl Into<SharedString>, messages: Vec<Message>) -> Self {
+impl Conversation {
+    fn new(title: impl Into<SharedString>, messages: Vec<Message>) -> Self {
         Self {
-            name: name.into(),
+            title: title.into(),
             messages,
             scroll_handle: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
         }
     }
+
+    fn untitled() -> Self {
+        Self::new("New conversation", Vec::new())
+    }
+}
+
+struct Project {
+    name: SharedString,
+    /// Most recent first.
+    conversations: Vec<Conversation>,
+    expanded: bool,
+}
+
+impl Project {
+    fn new(name: impl Into<SharedString>, conversations: Vec<Conversation>) -> Self {
+        Self {
+            name: name.into(),
+            conversations,
+            expanded: true,
+        }
+    }
+}
+
+/// Indices of a conversation within the workspace.
+#[derive(Clone, Copy, PartialEq)]
+struct Selection {
+    project: usize,
+    conversation: usize,
+}
+
+fn messages(turns: &[(Role, &str)]) -> Vec<Message> {
+    turns
+        .iter()
+        .map(|&(role, text)| Message {
+            role,
+            text: SharedString::from(text.to_string()),
+        })
+        .collect()
 }
 
 /// Mock conversation history until conversations are persisted.
@@ -94,58 +133,117 @@ fn mock_conversation() -> Vec<Message> {
              while the prompt stays pinned to the bottom so it is always within reach.",
         ),
     ];
-    turns
-        .into_iter()
-        .map(|(role, text)| Message {
-            role,
-            text: text.into(),
-        })
-        .collect()
+    messages(&turns)
+}
+
+/// Mock projects and conversations until they are persisted.
+fn mock_projects() -> Vec<Project> {
+    vec![
+        Project::new(
+            "multicoder",
+            vec![
+                Conversation::new("Workspace shell and conversation view", mock_conversation()),
+                Conversation::new(
+                    "Quit when the last window closes",
+                    messages(&[
+                        (
+                            Role::User,
+                            "Closing the window leaves the app running in the dock. Can it quit instead?",
+                        ),
+                        (
+                            Role::Assistant,
+                            "Sure. I subscribed to window-closed events and quit once no windows remain, \
+                             and bound cmd-q to a Quit action so the shortcut works too.",
+                        ),
+                    ]),
+                ),
+                Conversation::new(
+                    "Project scaffold",
+                    messages(&[
+                        (Role::User, "Set up a new Rust project with GPUI."),
+                        (
+                            Role::Assistant,
+                            "Created the crate with gpui and gpui_platform. Dependencies build with optimizations \
+                             even in dev so rendering stays smooth.",
+                        ),
+                    ]),
+                ),
+            ],
+        ),
+        Project::new(
+            "website",
+            vec![Conversation::new(
+                "Landing page copy",
+                messages(&[
+                    (
+                        Role::User,
+                        "Draft a short hero section for the MultiCoder landing page.",
+                    ),
+                    (
+                        Role::Assistant,
+                        "Run every coding agent you use, side by side, in one fast native window.\n\n\
+                         Keep each project's conversations together and switch between them without losing your place.",
+                    ),
+                ]),
+            )],
+        ),
+        Project::new("api-server", vec![Conversation::untitled()]),
+        Project::new("cli-tools", vec![Conversation::untitled()]),
+    ]
 }
 
 pub struct Workspace {
     projects: Vec<Project>,
-    selected_project: Option<usize>,
+    selected: Option<Selection>,
     prompt: Entity<TextArea>,
     untitled_count: usize,
 }
 
 impl Workspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        // Mock data until projects are persisted.
-        let projects = vec![
-            Project::new("multicoder", mock_conversation()),
-            Project::new("website", Vec::new()),
-            Project::new("api-server", Vec::new()),
-            Project::new("cli-tools", Vec::new()),
-        ];
         let mut workspace = Self {
-            projects,
-            selected_project: None,
+            projects: mock_projects(),
+            selected: None,
             prompt: cx.new(|cx| TextArea::new("Describe what you want to build…", cx)),
             untitled_count: 0,
         };
-        workspace.select_project(0, cx);
+        workspace.select(
+            Selection {
+                project: 0,
+                conversation: 0,
+            },
+            cx,
+        );
         workspace
     }
 
-    /// The selected project, if it has any conversation history.
-    fn selected_conversation(&self) -> Option<&Project> {
-        self.selected_project
-            .and_then(|ix| self.projects.get(ix))
-            .filter(|project| !project.messages.is_empty())
+    fn conversation(&self, selection: Selection) -> Option<&Conversation> {
+        self.projects
+            .get(selection.project)?
+            .conversations
+            .get(selection.conversation)
     }
 
-    fn select_project(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.selected_project == Some(ix) {
+    /// The selected conversation, if it has any history.
+    fn selected_history(&self) -> Option<&Conversation> {
+        self.selected
+            .and_then(|selection| self.conversation(selection))
+            .filter(|conversation| !conversation.messages.is_empty())
+    }
+
+    fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        if self.selected == Some(selection) {
             return;
         }
-        self.selected_project = Some(ix);
+        let Some(conversation) = self.conversation(selection) else {
+            return;
+        };
         // Conversations open at their most recent message.
-        self.projects[ix].scroll_handle.scroll_to_bottom();
+        conversation.scroll_handle.scroll_to_bottom();
+        self.selected = Some(selection);
 
         // Keep the prompt from crowding out the conversation above it.
-        let fraction = if self.selected_conversation().is_some() {
+        let fraction = if self.selected_history().is_some() {
             PROMPT_MAX_HEIGHT_WITH_CONVERSATION
         } else {
             PROMPT_MAX_HEIGHT_ALONE
@@ -166,10 +264,150 @@ impl Workspace {
             1 => "Untitled project".to_string(),
             n => format!("Untitled project {n}"),
         };
-        self.projects.insert(0, Project::new(name, Vec::new()));
-        self.selected_project = None;
-        self.select_project(0, cx);
+        self.projects
+            .insert(0, Project::new(name, vec![Conversation::untitled()]));
+        if let Some(selected) = &mut self.selected {
+            selected.project += 1;
+        }
+        self.select(
+            Selection {
+                project: 0,
+                conversation: 0,
+            },
+            cx,
+        );
         window.focus(&self.prompt_focus_handle(cx), cx);
+    }
+
+    fn create_conversation(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.projects.get_mut(project) else {
+            return;
+        };
+        target.conversations.insert(0, Conversation::untitled());
+        target.expanded = true;
+        if let Some(selected) = &mut self.selected
+            && selected.project == project
+        {
+            selected.conversation += 1;
+        }
+        self.select(
+            Selection {
+                project,
+                conversation: 0,
+            },
+            cx,
+        );
+        window.focus(&self.prompt_focus_handle(cx), cx);
+    }
+
+    fn toggle_project(&mut self, project: usize, cx: &mut Context<Self>) {
+        if let Some(project) = self.projects.get_mut(project) {
+            project.expanded = !project.expanded;
+            cx.notify();
+        }
+    }
+
+    fn render_project(&self, ix: usize, project: &Project, cx: &mut Context<Self>) -> AnyElement {
+        let group = SharedString::from(format!("project-header-{ix}"));
+        let holds_selection = self.selected.is_some_and(|selected| selected.project == ix);
+
+        let header = div()
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .rounded_md()
+            .hover(|style| style.bg(rgb(0x1e1e2e)))
+            .child(
+                div()
+                    .id("toggle")
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .pl_2()
+                    .py_1p5()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(if holds_selection && !project.expanded {
+                        rgb(0xcdd6f4)
+                    } else {
+                        rgb(0xa6adc8)
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(12.))
+                            .text_xs()
+                            .text_color(rgb(0x6c7086))
+                            .child(if project.expanded { "▾" } else { "▸" }),
+                    )
+                    .child(div().truncate().child(project.name.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(ix, cx))),
+            )
+            .child(
+                div()
+                    .id("new-conversation")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.))
+                    .mr_1()
+                    .rounded_sm()
+                    .text_color(rgb(0x6c7086))
+                    .cursor_pointer()
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .hover(|style| style.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)))
+                    .child("+")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.create_conversation(ix, window, cx)
+                    })),
+            );
+
+        let conversations = project.expanded.then(|| {
+            div().flex().flex_col().gap_0p5().children(
+                project
+                    .conversations
+                    .iter()
+                    .enumerate()
+                    .map(|(cix, conversation)| {
+                        let selection = Selection {
+                            project: ix,
+                            conversation: cix,
+                        };
+                        let selected = self.selected == Some(selection);
+                        div()
+                            .id(("conversation", cix))
+                            .pl(px(28.))
+                            .pr_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .truncate()
+                            .cursor_pointer()
+                            .when(selected, |this| {
+                                this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
+                            })
+                            .when(!selected, |this| {
+                                this.text_color(rgb(0x9399b2))
+                                    .hover(|style| style.bg(rgb(0x1e1e2e)))
+                            })
+                            .child(conversation.title.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| this.select(selection, cx)))
+                    }),
+            )
+        });
+
+        div()
+            .id(("project", ix))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(header)
+            .children(conversations)
+            .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -195,34 +433,21 @@ impl Workspace {
             .id("project-list")
             .flex()
             .flex_col()
-            .gap_0p5()
+            .gap_2()
             .flex_1()
             .overflow_y_scroll()
-            .children(self.projects.iter().enumerate().map(|(ix, project)| {
-                let selected = self.selected_project == Some(ix);
-                div()
-                    .id(("project", ix))
-                    .px_3()
-                    .py_1p5()
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(selected, |this| {
-                        this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
-                    })
-                    .when(!selected, |this| {
-                        this.text_color(rgb(0xa6adc8))
-                            .hover(|style| style.bg(rgb(0x1e1e2e)))
-                    })
-                    .child(project.name.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_project(ix, cx)))
-            }));
+            .children(
+                self.projects
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, project)| self.render_project(ix, project, cx)),
+            );
 
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(240.))
+            .w(px(260.))
             .h_full()
             .gap_3()
             .p_3()
@@ -270,7 +495,7 @@ impl Workspace {
         }
     }
 
-    fn render_conversation(project: &Project) -> impl IntoElement {
+    fn render_conversation(conversation: &Conversation) -> impl IntoElement {
         div()
             .relative()
             .flex()
@@ -280,7 +505,7 @@ impl Workspace {
             .child(
                 div()
                     .id("conversation")
-                    .track_scroll(&project.scroll_handle)
+                    .track_scroll(&conversation.scroll_handle)
                     .overflow_y_scroll()
                     .flex_1()
                     .min_h_0()
@@ -297,7 +522,7 @@ impl Workspace {
                             .gap_6()
                             .text_size(px(15.))
                             .line_height(px(22.))
-                            .children(project.messages.iter().map(Self::render_message)),
+                            .children(conversation.messages.iter().map(Self::render_message)),
                     ),
             )
             .child(
@@ -308,8 +533,8 @@ impl Workspace {
                     .h_full()
                     .w(px(SCROLLBAR_WIDTH))
                     .child(Scrollbar::vertical(
-                        &project.scroll_handle,
-                        &project.scrollbar,
+                        &conversation.scroll_handle,
+                        &conversation.scrollbar,
                     )),
             )
     }
@@ -317,15 +542,15 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main = match self.selected_conversation() {
+        let main = match self.selected_history() {
             // With history: the conversation scrolls, the prompt stays pinned below.
-            Some(project) => div()
+            Some(conversation) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .child(Self::render_conversation(project))
+                .child(Self::render_conversation(conversation))
                 .child(
                     div().flex_none().px_8().pb_8().pt_2().child(
                         div()
@@ -335,7 +560,7 @@ impl Render for Workspace {
                             .child(self.prompt.clone()),
                     ),
                 ),
-            // Fresh project: just the prompt, centered.
+            // New conversation: just the prompt, centered.
             None => div()
                 .flex()
                 .flex_1()
