@@ -27,6 +27,8 @@ use crate::workspace::Workspace;
 const KEY_CONTEXT: &str = "TextArea";
 /// Key context of the model picker modal; its actions navigate and confirm.
 const MODEL_MODAL_KEY_CONTEXT: &str = "ModelModal";
+/// Key context of the modal's search field; its actions edit the query.
+const SEARCH_FIELD_KEY_CONTEXT: &str = "SearchField";
 /// Placeholder of the modal's search field.
 const SEARCH_PLACEHOLDER: &str = "Search models…";
 /// Inner padding of the text area; also the margin kept around the cursor
@@ -141,6 +143,26 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", ModalSelect, modal),
         KeyBinding::new("up", ModalUp, modal),
         KeyBinding::new("down", ModalDown, modal),
+    ]);
+    // The search field is a text input of its own, so it binds the editing keys.
+    // Enter, up, down and escape are left to the modal: they confirm the picker,
+    // move its highlight and close it, even while the query has focus.
+    let search = Some(SEARCH_FIELD_KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, search),
+        KeyBinding::new("delete", Delete, search),
+        KeyBinding::new("left", Left, search),
+        KeyBinding::new("right", Right, search),
+        KeyBinding::new("shift-left", SelectLeft, search),
+        KeyBinding::new("shift-right", SelectRight, search),
+        KeyBinding::new("cmd-a", SelectAll, search),
+        KeyBinding::new("home", Home, search),
+        KeyBinding::new("end", End, search),
+        KeyBinding::new("cmd-left", Home, search),
+        KeyBinding::new("cmd-right", End, search),
+        KeyBinding::new("cmd-v", Paste, search),
+        KeyBinding::new("cmd-c", Copy, search),
+        KeyBinding::new("cmd-x", Cut, search),
     ])
 }
 
@@ -1643,6 +1665,8 @@ pub struct SearchField {
     value: String,
     selected_range: Range<usize>,
     selection_reversed: bool,
+    /// Whether a mouse drag is extending the selection.
+    is_selecting: bool,
     /// The last painted line and its bounds, for hit-testing.
     last_line: Option<WrappedLine>,
     last_bounds: Bounds<Pixels>,
@@ -1655,6 +1679,7 @@ impl SearchField {
             value: String::new(),
             selected_range: 0..0,
             selection_reversed: false,
+            is_selecting: false,
             last_line: None,
             last_bounds: Bounds::default(),
         }
@@ -1689,6 +1714,201 @@ impl SearchField {
         utf8_offset_for_utf16(&self.value, range_utf16.start)
             ..utf8_offset_for_utf16(&self.value, range_utf16.end)
     }
+
+    // --- Actions -----------------------------------------------------------
+
+    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        } else {
+            self.move_to(self.selected_range.start, window, cx);
+        }
+    }
+
+    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.next_boundary(self.cursor_offset()), window, cx);
+        } else {
+            self.move_to(self.selected_range.end, window, cx);
+        }
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+        self.select_to(self.value.len(), window, cx);
+    }
+
+    fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+    }
+
+    fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.value.len(), window, cx);
+    }
+
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let prev = self.previous_boundary(self.cursor_offset());
+            if self.cursor_offset() == prev {
+                return;
+            }
+            self.select_to(prev, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let next = self.next_boundary(self.cursor_offset());
+            if self.cursor_offset() == next {
+                return;
+            }
+            self.select_to(next, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.replace_text_in_range(None, &text, window, cx);
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.value[self.selected_range.clone()].to_string(),
+            ));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.value[self.selected_range.clone()].to_string(),
+            ));
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    // --- Mouse -------------------------------------------------------------
+
+    /// Puts the caret where the click landed, or starts a selection with shift.
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.is_selecting = true;
+        let offset = self.offset_for_point(event.position);
+        if event.modifiers.shift {
+            self.select_to(offset, window, cx);
+        } else {
+            self.move_to(offset, window, cx);
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_selecting {
+            let offset = self.offset_for_point(event.position);
+            self.select_to(offset, window, cx);
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    // --- Helpers -----------------------------------------------------------
+
+    fn move_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let offset = self.boundary_near(offset);
+        self.selected_range = offset..offset;
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn select_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let offset = self.boundary_near(offset);
+        if self.selection_reversed {
+            self.selected_range.start = offset;
+        } else {
+            self.selected_range.end = offset;
+        }
+        if self.selected_range.end < self.selected_range.start {
+            self.selection_reversed = !self.selection_reversed;
+            self.selected_range = self.selected_range.end..self.selected_range.start;
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// The start of the grapheme before `offset`, so editing never splits one.
+    fn previous_boundary(&self, offset: usize) -> usize {
+        self.value
+            .grapheme_indices(true)
+            .rev()
+            .find_map(|(idx, _)| (idx < offset).then_some(idx))
+            .unwrap_or(0)
+    }
+
+    /// The start of the grapheme at or after `offset`.
+    fn next_boundary(&self, offset: usize) -> usize {
+        self.value
+            .grapheme_indices(true)
+            .find_map(|(idx, _)| (idx > offset).then_some(idx))
+            .unwrap_or(self.value.len())
+    }
+
+    /// The byte offset a point lands on, measured against the last painted line.
+    fn offset_for_point(&self, position: Point<Pixels>) -> usize {
+        self.last_line.as_ref().map_or(0, |line| {
+            let index =
+                line.unwrapped_layout.closest_index_for_x(position.x - self.last_bounds.left());
+            index.clamp(0, self.value.len())
+        })
+    }
+
+    /// The grapheme boundary nearest `offset`.
+    ///
+    /// A click resolves to a glyph, and a character made of several code points
+    /// — an accent over a letter, a flag, a family emoji — has one glyph per
+    /// piece, so a click can land between them. Editing from there would delete
+    /// half a character, so the caret is always pulled to the nearer edge.
+    fn boundary_near(&self, offset: usize) -> usize {
+        let offset = offset.clamp(0, self.value.len());
+        let mut before = 0;
+        let mut after = self.value.len();
+        for (idx, _) in self.value.grapheme_indices(true) {
+            if idx <= offset {
+                before = idx;
+            } else {
+                after = idx;
+                break;
+            }
+        }
+        if offset - before <= after - offset {
+            before
+        } else {
+            after
+        }
+    }
 }
 
 impl Focusable for SearchField {
@@ -1703,10 +1923,23 @@ impl Render for SearchField {
         div()
             .id("search-field")
             .track_focus(&self.focus_handle)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
-            )
+            .key_context(SEARCH_FIELD_KEY_CONTEXT)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::copy))
             .flex()
             .items_center()
             .px_3()
@@ -1775,7 +2008,12 @@ impl EntityInputHandler for SearchField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.range_from_utf16(&range_utf16.unwrap_or_else(|| self.selected_range.clone()));
+        // Only the incoming range is UTF-16: `selected_range` is already UTF-8,
+        // and reading it as UTF-16 shifts the edit past the caret for anything
+        // outside ASCII, which deletes the wrong text or nothing at all.
+        let range = range_utf16
+            .map(|range_utf16| self.range_from_utf16(&range_utf16))
+            .unwrap_or_else(|| self.selected_range.clone());
         self.value.replace_range(range.clone(), new_text);
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
@@ -1791,7 +2029,9 @@ impl EntityInputHandler for SearchField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.range_from_utf16(&range_utf16.unwrap_or_else(|| self.selected_range.clone()));
+        let range = range_utf16
+            .map(|range_utf16| self.range_from_utf16(&range_utf16))
+            .unwrap_or_else(|| self.selected_range.clone());
         self.value.replace_range(range.clone(), new_text);
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
@@ -2032,4 +2272,176 @@ fn utf16_offset_for_utf8(value: &str, utf8_offset: usize) -> usize {
         utf16_count += ch.len_utf16();
     }
     utf16_count
+}
+
+/// Editing behaviour of the model picker's search field.
+///
+/// Gated behind `test-support` because gpui's in-process harness drags in
+/// criterion, proptest and plotters, which an ordinary build should not pay for.
+/// Run them with `cargo test --features test-support`.
+#[cfg(all(test, feature = "test-support", target_os = "macos"))]
+mod tests {
+    use super::{SearchField, bind_keys};
+    use gpui::{
+        AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, Modifiers,
+        ParentElement, Render, TestAppContext, VisualTestContext, Window, div, point,
+    };
+    use std::ops::Range;
+
+    /// The modal body, so the field sits in the key context it has in the app.
+    struct ModalHost {
+        search: Entity<SearchField>,
+    }
+
+    impl Render for ModalHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().key_context("ModelModal").child(self.search.clone())
+        }
+    }
+
+    fn modal(cx: &mut TestAppContext) -> (Entity<ModalHost>, &mut VisualTestContext) {
+        cx.update(bind_keys);
+        cx.add_window_view(|_, cx| ModalHost {
+            search: cx.new(SearchField::new),
+        })
+    }
+
+    fn focus(host: &Entity<ModalHost>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.focus(&host.read(cx).search.focus_handle(cx), cx));
+    }
+
+    fn query(host: &Entity<ModalHost>, cx: &mut VisualTestContext) -> String {
+        cx.update(|_, cx| host.read(cx).search.read(cx).value())
+            .to_string()
+    }
+
+    fn selection(host: &Entity<ModalHost>, cx: &mut VisualTestContext) -> Range<usize> {
+        cx.update(|_, cx| host.read(cx).search.read(cx).selected_range.clone())
+    }
+
+    /// Clicks where byte offset `offset` is painted on the last line.
+    fn click_at(host: &Entity<ModalHost>, cx: &mut VisualTestContext, offset: usize) {
+        let (x, y) = cx.update(|_, cx| {
+            let field = host.read(cx).search.read(cx);
+            let line = field
+                .last_line
+                .as_ref()
+                .expect("the field has not painted yet");
+            (
+                field.last_bounds.left() + line.unwrapped_layout.x_for_index(offset),
+                field.last_bounds.center().y,
+            )
+        });
+        cx.simulate_click(point(x, y), Modifiers::default());
+    }
+
+    // Deleting. The field stores UTF-8 offsets, so anything that converts the
+    // caret position has to know which encoding it is holding.
+
+    #[gpui::test]
+    fn backspace_deletes_a_multibyte_character(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("caf\u{e9}");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(query(&host, cx), "caf");
+    }
+
+    #[gpui::test]
+    fn backspace_deletes_a_combining_cluster(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("e\u{301}");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(query(&host, cx), "");
+    }
+
+    /// Two accented characters: the byte offset runs ahead of the UTF-16 offset,
+    /// so a caret read as UTF-16 lands past the end of the string.
+    #[gpui::test]
+    fn backspace_after_two_multibyte_characters(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("\u{e9}\u{e9}");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(query(&host, cx), "\u{e9}");
+    }
+
+    #[gpui::test]
+    fn backspace_in_the_middle_of_multibyte_text(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("\u{e9}\u{e9}");
+        cx.simulate_keystrokes("left");
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(query(&host, cx), "\u{e9}");
+    }
+
+    #[gpui::test]
+    fn select_all_then_backspace_clears_multibyte_text(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("\u{e9}\u{e9}");
+        cx.simulate_keystrokes("cmd-a backspace");
+        assert_eq!(query(&host, cx), "");
+    }
+
+    // Caret movement.
+
+    #[gpui::test]
+    fn arrows_stop_on_grapheme_boundaries(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("caf\u{e9}");
+        cx.simulate_keystrokes("left");
+        assert_eq!(selection(&host, cx), 3..3);
+        cx.simulate_input("x");
+        assert_eq!(query(&host, cx), "cafx\u{e9}");
+    }
+
+    // Clicking. A click resolves to a glyph, and a character made of several
+    // code points has one glyph per piece, so it can land inside a cluster.
+
+    #[gpui::test]
+    fn click_then_backspace_deletes_the_character_before_the_caret(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("caf\u{e9}");
+        click_at(&host, cx, 3);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(query(&host, cx), "ca\u{e9}");
+    }
+
+    #[gpui::test]
+    fn click_then_forward_delete(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("caf\u{e9}");
+        click_at(&host, cx, 3);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(query(&host, cx), "caf");
+    }
+
+    #[gpui::test]
+    fn clicking_never_lands_inside_a_grapheme(cx: &mut TestAppContext) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("e\u{301}");
+        click_at(&host, cx, 1);
+        let range = selection(&host, cx);
+        assert_eq!(range.start, range.end);
+        assert_ne!(range.start, 1);
+    }
+
+    #[gpui::test]
+    fn forward_delete_after_clicking_inside_a_cluster_deletes_the_whole_grapheme(
+        cx: &mut TestAppContext,
+    ) {
+        let (host, cx) = modal(cx);
+        focus(&host, cx);
+        cx.simulate_input("e\u{301}");
+        click_at(&host, cx, 1);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(query(&host, cx), "");
+    }
 }
