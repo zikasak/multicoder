@@ -9,6 +9,8 @@ gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] 
 unicode-segmentation = "1.14.0"
 # Claude Code sessions for conversations (github.com/meawoppl/rust-code-agent-sdks)
 claude-codes = { version = "2", default-features = false, features = ["types", "async-client"] }
+# Pi coding agent sessions for conversations (github.com/meawoppl/rust-code-agent-sdks)
+pi-codes = { version = "1", default-features = false, features = ["types", "async-client"] }
 tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 

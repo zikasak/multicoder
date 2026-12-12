@@ -11,6 +11,7 @@ use gpui::{
 use tokio::sync::mpsc;
 
 use crate::claude::{ClaudeEvent, ClaudeSession};
+use crate::pi::{PiEvent, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::text_area::{Submitted, TextArea};
 
@@ -35,6 +36,82 @@ struct Message {
     text: SharedString,
 }
 
+/// Which coding agent drives a conversation.
+#[derive(Clone, Copy, PartialEq)]
+enum AgentKind {
+    /// Claude Code, through `claude-codes`.
+    Claude,
+    /// The pi coding agent, through `pi-codes`.
+    Pi,
+}
+
+impl AgentKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Pi => "Pi",
+        }
+    }
+}
+
+/// A conversation's running agent session, whichever backend drives it.
+/// Cheap to clone: the payload is a channel sender.
+#[derive(Clone)]
+enum Backend {
+    Claude(ClaudeSession),
+    Pi(PiSession),
+}
+
+impl Backend {
+    /// Matches streamed events back to the conversation that owns them.
+    /// Claude and pi sessions number independently, so events are matched
+    /// on kind as well as id.
+    fn id(&self) -> usize {
+        match self {
+            Self::Claude(session) => session.id,
+            Self::Pi(session) => session.id,
+        }
+    }
+
+    /// Which agent backend this session runs.
+    fn kind(&self) -> AgentKind {
+        match self {
+            Self::Claude(_) => AgentKind::Claude,
+            Self::Pi(_) => AgentKind::Pi,
+        }
+    }
+
+    /// Queues the next prompt for the backend.
+    fn send(&self, text: &str) {
+        match self {
+            Self::Claude(session) => session.send(text),
+            Self::Pi(session) => session.send(text),
+        }
+    }
+}
+
+/// A conversation's agent event stream, from whichever backend drives it.
+enum AgentStream {
+    Claude(mpsc::UnboundedReceiver<ClaudeEvent>),
+    Pi(mpsc::UnboundedReceiver<PiEvent>),
+}
+
+impl AgentStream {
+    /// The next event from the stream, tagged with its backend.
+    async fn recv(&mut self) -> Option<AgentEvent> {
+        match self {
+            Self::Claude(events) => events.recv().await.map(AgentEvent::Claude),
+            Self::Pi(events) => events.recv().await.map(AgentEvent::Pi),
+        }
+    }
+}
+
+/// An agent event from either backend, folded into the conversation.
+enum AgentEvent {
+    Claude(ClaudeEvent),
+    Pi(PiEvent),
+}
+
 /// Where a conversation's agent works.
 enum Workdir {
     /// Directly in the project folder.
@@ -47,8 +124,10 @@ struct Conversation {
     title: SharedString,
     workdir: Workdir,
     messages: Vec<Message>,
-    /// The conversation's Claude Code session, started with its first prompt.
-    claude: Option<ClaudeSession>,
+    /// Which coding agent the conversation runs when it starts.
+    agent_kind: AgentKind,
+    /// The conversation's agent session, started with its first prompt.
+    agent: Option<Backend>,
     /// Assistant text accumulating for the turn in progress.
     streaming: Option<String>,
     scroll_handle: ScrollHandle,
@@ -75,7 +154,8 @@ impl Conversation {
             title: title.into(),
             workdir: Workdir::Project,
             messages,
-            claude: None,
+            agent_kind: AgentKind::Claude,
+            agent: None,
             streaming: None,
             scroll_handle: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
@@ -380,16 +460,25 @@ impl Workspace {
         });
         conversation.scroll_handle.scroll_to_bottom();
 
-        // The conversation's Claude session starts with its first prompt and
+        // The conversation's agent session starts with its first prompt and
         // lives on for the later ones.
-        let mut session = conversation.claude.clone();
-        let mut events = None;
-        if session.is_none() {
+        let mut backend = conversation.agent.clone();
+        let mut stream = None;
+        if backend.is_none() {
             let path = conversation.path(project).to_path_buf();
-            let (started, rx) = ClaudeSession::start(&path);
-            session = Some(started.clone());
-            conversation.claude = Some(started);
-            events = Some(rx);
+            let (started, rx) = match conversation.agent_kind {
+                AgentKind::Claude => {
+                    let (session, rx) = ClaudeSession::start(&path);
+                    (Backend::Claude(session), AgentStream::Claude(rx))
+                }
+                AgentKind::Pi => {
+                    let (session, rx) = PiSession::start(&path);
+                    (Backend::Pi(session), AgentStream::Pi(rx))
+                }
+            };
+            backend = Some(started.clone());
+            conversation.agent = Some(started);
+            stream = Some(rx);
         }
 
         // The most recently active conversation moves to the top.
@@ -405,28 +494,28 @@ impl Workspace {
         }
         cx.notify();
 
-        if let (Some(rx), Some(session)) = (events, session.as_ref()) {
-            self.watch_claude(session.id, rx, window, cx);
+        if let (Some(stream), Some(backend)) = (stream, backend.as_ref()) {
+            self.watch_agent(backend.id(), stream, window, cx);
         }
-        if let Some(session) = session {
-            session.send(text);
+        if let Some(backend) = backend {
+            backend.send(text);
         }
     }
 
-    /// Folds a conversation's Claude events into its messages until the
+    /// Folds a conversation's agent events into its messages until the
     /// conversation — and the CLI process behind it — goes away.
-    fn watch_claude(
+    fn watch_agent(
         &mut self,
         session_id: usize,
-        mut events: mpsc::UnboundedReceiver<ClaudeEvent>,
+        mut stream: AgentStream,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.spawn_in(window, async move |workspace, cx| {
-            while let Some(event) = events.recv().await {
+            while let Some(event) = stream.recv().await {
                 if workspace
                     .update(cx, |workspace, cx| {
-                        workspace.apply_claude_event(session_id, event, cx)
+                        workspace.apply_agent_event(session_id, event, cx)
                     })
                     .is_err()
                 {
@@ -437,43 +526,45 @@ impl Workspace {
         .detach();
     }
 
-    fn apply_claude_event(
-        &mut self,
-        session_id: usize,
-        event: ClaudeEvent,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_agent_event(&mut self, session_id: usize, event: AgentEvent, cx: &mut Context<Self>) {
+        // Claude and pi sessions number independently, so the event's
+        // backend disambiguates the conversation that owns it.
+        let kind = match &event {
+            AgentEvent::Claude(_) => AgentKind::Claude,
+            AgentEvent::Pi(_) => AgentKind::Pi,
+        };
         let Some(conversation) = self
             .projects
             .iter_mut()
             .flat_map(|project| project.conversations.iter_mut())
             .find(|conversation| {
                 conversation
-                    .claude
+                    .agent
                     .as_ref()
-                    .is_some_and(|session| session.id == session_id)
+                    .is_some_and(|backend| backend.id() == session_id && backend.kind() == kind)
             })
         else {
             return;
         };
         match event {
-            ClaudeEvent::TurnStart => {
+            AgentEvent::Claude(ClaudeEvent::TurnStart) | AgentEvent::Pi(PiEvent::TurnStart) => {
                 Self::finalize_streaming(conversation);
                 conversation.streaming = Some(String::new());
             }
-            ClaudeEvent::Delta(text) => {
+            AgentEvent::Claude(ClaudeEvent::Delta(text)) | AgentEvent::Pi(PiEvent::Delta(text)) => {
                 conversation
                     .streaming
                     .get_or_insert_with(String::new)
                     .push_str(&text);
                 conversation.scroll_handle.scroll_to_bottom();
             }
-            ClaudeEvent::TurnDone => {
+            AgentEvent::Claude(ClaudeEvent::TurnDone) | AgentEvent::Pi(PiEvent::TurnDone) => {
                 Self::finalize_streaming(conversation);
                 conversation.streaming = None;
                 conversation.scroll_handle.scroll_to_bottom();
             }
-            ClaudeEvent::Failed(message) => {
+            AgentEvent::Claude(ClaudeEvent::Failed(message))
+            | AgentEvent::Pi(PiEvent::Failed(message)) => {
                 Self::finalize_streaming(conversation);
                 conversation.streaming = None;
                 conversation.messages.push(Message {
@@ -650,6 +741,21 @@ impl Workspace {
             Workdir::Project
         };
         self.projects[selection.project].conversations[selection.conversation].workdir = workdir;
+        cx.notify();
+    }
+
+    /// Lets a conversation that hasn't started choose its coding agent.
+    fn set_agent(&mut self, selection: Selection, kind: AgentKind, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.get(selection.project) else {
+            return;
+        };
+        let Some(conversation) = project.conversations.get(selection.conversation) else {
+            return;
+        };
+        if !conversation.messages.is_empty() || kind == conversation.agent_kind {
+            return;
+        }
+        self.projects[selection.project].conversations[selection.conversation].agent_kind = kind;
         cx.notify();
     }
 
@@ -879,15 +985,33 @@ impl Workspace {
             div()
                 .text_sm()
                 .text_color(rgb(0x6c7086))
-                .child("Claude is working…")
+                .child("Working…")
                 .into_any_element()
         } else {
             Self::render_assistant_text(streaming)
         })
     }
 
-    /// Title bar of the main area: what the conversation is and where its agent works.
+    /// Title bar of the main area: what the conversation is, which agent
+    /// drives it, and where that agent works.
     fn render_header(project: &Project, conversation: &Conversation) -> impl IntoElement {
+        // Badge naming the agent driving a started conversation.
+        let agent_badge = conversation.agent.as_ref().map(|_| {
+            div()
+                .flex_none()
+                .max_w(px(120.))
+                .truncate()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(match conversation.agent_kind {
+                    AgentKind::Claude => rgb(0x89b4fa),
+                    AgentKind::Pi => rgb(0xa6e3a1),
+                })
+                .bg(rgb(0x181825))
+                .child(conversation.agent_kind.label())
+        });
         let badge = match &conversation.workdir {
             Workdir::Project => div()
                 .text_color(rgb(0x9399b2))
@@ -942,6 +1066,7 @@ impl Workspace {
                             .child(display_path(conversation.path(project))),
                     ),
             )
+            .children(agent_badge)
             .child(
                 badge
                     .flex_none()
@@ -1012,6 +1137,61 @@ impl Workspace {
             )
     }
 
+    /// Lets a conversation that hasn't started choose between the coding
+    /// agents that can drive it.
+    fn render_agent_picker(
+        &self,
+        selection: Selection,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let option = |id: &'static str, label: &'static str, active: bool, kind: AgentKind| {
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
+                })
+                .when(!active, |this| {
+                    this.text_color(rgb(0x9399b2))
+                        .hover(|style| style.text_color(rgb(0xcdd6f4)))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_agent(selection, kind, cx)))
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(div().text_color(rgb(0x6c7086)).child("Agent"))
+            .child(
+                div()
+                    .flex()
+                    .p_0p5()
+                    .rounded_lg()
+                    .bg(rgb(0x181825))
+                    .border_1()
+                    .border_color(rgb(0x313244))
+                    .child(option(
+                        "agent-claude",
+                        "Claude",
+                        conversation.agent_kind == AgentKind::Claude,
+                        AgentKind::Claude,
+                    ))
+                    .child(option(
+                        "agent-pi",
+                        "Pi",
+                        conversation.agent_kind == AgentKind::Pi,
+                        AgentKind::Pi,
+                    )),
+            )
+    }
+
     fn render_conversation(conversation: &Conversation) -> impl IntoElement {
         div()
             .relative()
@@ -1076,8 +1256,8 @@ impl Render for Workspace {
                 let main = main.child(Self::render_header(project, conversation));
                 let prompt = conversation.prompt.clone();
                 if conversation.messages.is_empty() {
-                    // New conversation: the prompt is centered, with a choice of
-                    // where the agent works until the conversation starts.
+                    // New conversation: the prompt is centered, with choices of
+                    // agent and workdir until the conversation starts.
                     main.child(
                         div()
                             .flex()
@@ -1094,6 +1274,7 @@ impl Render for Workspace {
                                     .w_full()
                                     .max_w(px(CONTENT_MAX_WIDTH))
                                     .child(prompt)
+                                    .child(self.render_agent_picker(selection, conversation, cx))
                                     .child(self.render_workdir_picker(selection, conversation, cx)),
                             ),
                     )

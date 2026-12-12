@@ -2716,6 +2716,7 @@ dependencies = [
  "claude-codes",
  "gpui",
  "gpui_platform",
+ "pi-codes",
  "tokio",
  "unicode-segmentation",
  "uuid",
@@ -3383,6 +3384,19 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pi-codes"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f763859889d491c88733725e95b4a14e28ee37c1c217811b1acecc14161acfa"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "which",
+]
 
 [[package]]
 name = "pico-args"

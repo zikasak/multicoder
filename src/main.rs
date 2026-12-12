@@ -1,4 +1,5 @@
 mod claude;
+mod pi;
 mod scrollbar;
 mod text_area;
 mod workspace;
