@@ -35,7 +35,7 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let workspace = cx.new(Workspace::new);
+                let workspace = cx.new(|cx| Workspace::new(window, cx));
                 if let Some(prompt) = workspace.read(cx).prompt_focus_handle(cx) {
                     window.focus(&prompt, cx);
                 }
