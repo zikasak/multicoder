@@ -96,6 +96,9 @@ pub struct TextArea {
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
+    /// The cursor sits at a soft wrap and is shown at the end of the earlier
+    /// row rather than the start of the next one.
+    cursor_upstream: bool,
     marked_range: Option<Range<usize>>,
     is_selecting: bool,
     /// Horizontal position kept while moving up/down through rows.
@@ -173,13 +176,16 @@ impl Layout {
     }
 
     /// The row the cursor at `offset` is displayed on. An offset at a soft
-    /// wrap belongs to the start of the following row.
-    fn row_for_offset(&self, offset: usize) -> usize {
+    /// wrap belongs to the start of the following row, unless `upstream`
+    /// places it at the end of the earlier row.
+    fn row_for_offset(&self, offset: usize, upstream: bool) -> usize {
         self.rows
             .iter()
             .position(|row| {
                 offset >= row.range.start
-                    && (offset < row.range.end || (row.is_line_end && offset == row.range.end))
+                    && (offset < row.range.end
+                        || (offset == row.range.end
+                            && (row.is_line_end || (upstream && offset > row.range.start))))
             })
             .unwrap_or(self.rows.len().saturating_sub(1))
     }
@@ -196,32 +202,31 @@ impl Layout {
         self.bounds.top() + self.line_height * row as f32
     }
 
-    /// The content offset closest to horizontal position `x` on `row`.
-    fn offset_for_x(&self, row: usize, x: Pixels) -> usize {
+    /// The content offset closest to horizontal position `x` on `row`, and
+    /// whether it is the end of a soft-wrapped row (upstream affinity), so
+    /// the cursor stays after this row's last character instead of jumping
+    /// to the start of the next row.
+    fn offset_for_x(&self, row: usize, x: Pixels) -> (usize, bool) {
         let row = &self.rows[row];
         let line = &self.lines[row.line_ix];
         let local = line.unwrapped_layout.closest_index_for_x(x + row.start_x);
-        let start = row.range.start - row.line_start;
-        let mut end = row.range.end - row.line_start;
-        // On a soft-wrapped row, stop before the break so the cursor stays on
-        // this row instead of jumping to the start of the next one.
-        if !row.is_line_end && end > start {
-            end = line.text[..end]
-                .char_indices()
-                .next_back()
-                .map_or(start, |(ix, _)| ix.max(start));
-        }
-        row.line_start + local.clamp(start, end)
+        let offset = row.line_start
+            + local.clamp(
+                row.range.start - row.line_start,
+                row.range.end - row.line_start,
+            );
+        let upstream = !row.is_line_end && offset == row.range.end && offset > row.range.start;
+        (offset, upstream)
     }
 
-    fn offset_for_position(&self, position: Point<Pixels>) -> usize {
+    fn offset_for_position(&self, position: Point<Pixels>) -> (usize, bool) {
         if position.y < self.bounds.top() {
-            return 0;
+            return (0, false);
         }
         let row = ((position.y - self.bounds.top()) / self.line_height).floor() as usize;
         match self.rows.get(row) {
             Some(_) => self.offset_for_x(row, position.x - self.bounds.left()),
-            None => self.rows.last().map_or(0, |row| row.range.end),
+            None => (self.rows.last().map_or(0, |row| row.range.end), false),
         }
     }
 }
@@ -237,6 +242,7 @@ impl TextArea {
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
+            cursor_upstream: false,
             marked_range: None,
             is_selecting: false,
             goal_x: None,
@@ -297,7 +303,7 @@ impl TextArea {
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
         let offset = match self.fresh_layout() {
             Some(layout) => {
-                let row = layout.row_for_offset(self.cursor_offset());
+                let row = layout.row_for_offset(self.cursor_offset(), self.cursor_upstream);
                 layout.rows[row].range.start
             }
             None => self.line_range_at(self.cursor_offset()).start,
@@ -306,14 +312,15 @@ impl TextArea {
     }
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
-        let offset = match self.fresh_layout() {
+        let (offset, upstream) = match self.fresh_layout() {
             Some(layout) => {
-                let row = layout.row_for_offset(self.cursor_offset());
+                let row = layout.row_for_offset(self.cursor_offset(), self.cursor_upstream);
                 layout.offset_for_x(row, Pixels::MAX)
             }
-            None => self.line_range_at(self.cursor_offset()).end,
+            None => (self.line_range_at(self.cursor_offset()).end, false),
         };
         self.move_to(offset, window, cx);
+        self.cursor_upstream = upstream;
     }
 
     fn doc_start(&mut self, _: &DocStart, window: &mut Window, cx: &mut Context<Self>) {
@@ -389,12 +396,13 @@ impl TextArea {
     ) {
         window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
-        let offset = self.index_for_position(event.position);
+        let (offset, upstream) = self.index_for_position(event.position);
         if event.modifiers.shift {
             self.select_to(offset, window, cx);
         } else {
             self.move_to(offset, window, cx)
         }
+        self.cursor_upstream = upstream;
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -408,7 +416,9 @@ impl TextArea {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_position(event.position), window, cx);
+            let (offset, upstream) = self.index_for_position(event.position);
+            self.select_to(offset, window, cx);
+            self.cursor_upstream = upstream;
         }
     }
 
@@ -417,6 +427,7 @@ impl TextArea {
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.cursor_upstream = false;
         self.goal_x = None;
         self.autoscroll = true;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -433,6 +444,7 @@ impl TextArea {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.cursor_upstream = false;
         self.goal_x = None;
         self.autoscroll = true;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -449,30 +461,31 @@ impl TextArea {
         cx: &mut Context<Self>,
     ) {
         let offset = self.cursor_offset();
-        let (target, goal_x) = match self.fresh_layout() {
+        let (target, upstream, goal_x) = match self.fresh_layout() {
             Some(layout) => {
-                let row = layout.row_for_offset(offset);
+                let row = layout.row_for_offset(offset, self.cursor_upstream);
                 let goal_x = self
                     .goal_x
                     .unwrap_or_else(|| layout.x_for_offset(row, offset));
                 let target_row = row as isize + delta;
-                let target = if target_row < 0 {
-                    0
+                let (target, upstream) = if target_row < 0 {
+                    (0, false)
                 } else if target_row as usize >= layout.rows.len() {
-                    self.content.len()
+                    (self.content.len(), false)
                 } else {
                     layout.offset_for_x(target_row as usize, goal_x)
                 };
-                (target, Some(goal_x))
+                (target, upstream, Some(goal_x))
             }
-            None if delta < 0 => (0, None),
-            None => (self.content.len(), None),
+            None if delta < 0 => (0, false, None),
+            None => (self.content.len(), false, None),
         };
         if select {
             self.select_to(target, window, cx);
         } else {
             self.move_to(target, window, cx);
         }
+        self.cursor_upstream = upstream;
         self.goal_x = goal_x;
     }
 
@@ -499,13 +512,14 @@ impl TextArea {
             .filter(|layout| layout.revision == self.revision && !self.content.is_empty())
     }
 
-    fn index_for_position(&self, position: Point<Pixels>) -> usize {
+    fn index_for_position(&self, position: Point<Pixels>) -> (usize, bool) {
         self.fresh_layout()
-            .map_or(0, |layout| layout.offset_for_position(position))
+            .map_or((0, false), |layout| layout.offset_for_position(position))
     }
 
     fn content_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.revision += 1;
+        self.cursor_upstream = false;
         self.goal_x = None;
         self.autoscroll = true;
         window.notify_text_input_changed(&self.focus_handle);
@@ -595,6 +609,7 @@ impl EntityInputHandler for TextArea {
     ) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.cursor_upstream = false;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -683,7 +698,9 @@ impl EntityInputHandler for TextArea {
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
         let layout = self.fresh_layout()?;
-        let row = layout.row_for_offset(range.start);
+        let upstream =
+            self.cursor_upstream && range.is_empty() && range.start == self.cursor_offset();
+        let row = layout.row_for_offset(range.start, upstream);
         let end = range.end.min(layout.rows[row].range.end);
         let top = layout.row_top(row);
         let left = layout.bounds.left();
@@ -702,7 +719,7 @@ impl EntityInputHandler for TextArea {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let offset = self.fresh_layout()?.offset_for_position(point);
+        let (offset, _) = self.fresh_layout()?.offset_for_position(point);
         Some(self.offset_to_utf16(offset))
     }
 }
@@ -1006,7 +1023,7 @@ impl Element for TextElement {
         let cursor_row = if is_placeholder {
             0
         } else {
-            layout.row_for_offset(cursor_offset)
+            layout.row_for_offset(cursor_offset, input.cursor_upstream)
         };
 
         if selected.is_empty() {
