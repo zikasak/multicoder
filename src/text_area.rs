@@ -97,6 +97,8 @@ pub struct TextArea {
     autoscroll: bool,
     /// Layout from the last paint, used for hit-testing and cursor movement.
     last_layout: Option<Layout>,
+    /// How tall the area may grow, as a fraction of the window height.
+    max_height_fraction: f32,
 }
 
 /// One painted row of text. A logical line becomes several rows when wrapped.
@@ -231,6 +233,7 @@ impl TextArea {
             goal_x: None,
             autoscroll: false,
             last_layout: None,
+            max_height_fraction: 0.7,
         }
     }
 
@@ -694,10 +697,22 @@ impl Focusable for TextArea {
     }
 }
 
+impl TextArea {
+    /// Sets how tall the area may grow before it scrolls, as a fraction of
+    /// the window height.
+    pub fn set_max_height_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if self.max_height_fraction != fraction {
+            self.max_height_fraction = fraction;
+            self.autoscroll = true;
+            cx.notify();
+        }
+    }
+}
+
 impl Render for TextArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        let max_height = (window.viewport_size().height * 0.7).max(px(160.));
+        let max_height = (window.viewport_size().height * self.max_height_fraction).max(px(160.));
         div()
             .id("text-area")
             .key_context(KEY_CONTEXT)
