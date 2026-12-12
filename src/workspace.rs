@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use claude_codes::ClaudeModel;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, ScrollHandle,
     SharedString, Window, div, prelude::*, px, rgb,
@@ -11,7 +12,7 @@ use gpui::{
 use tokio::sync::mpsc;
 
 use crate::claude::{ClaudeEvent, ClaudeSession};
-use crate::pi::{PiEvent, PiSession};
+use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::text_area::{Submitted, TextArea};
 
@@ -52,6 +53,47 @@ impl AgentKind {
             Self::Pi => "Pi",
         }
     }
+}
+
+/// The model a conversation runs when its agent starts.
+#[derive(Clone, PartialEq)]
+enum AgentModel {
+    /// A Claude Code model, chosen from the CLI's model list.
+    Claude(ClaudeModel),
+    /// A pi model, named by its provider and model id.
+    Pi {
+        provider: SharedString,
+        model: SharedString,
+    },
+}
+
+impl AgentModel {
+    /// The model a freshly created conversation of `kind` runs on.
+    fn default_for(kind: AgentKind) -> Self {
+        match kind {
+            AgentKind::Claude => Self::Claude(ClaudeModel::Sonnet),
+            AgentKind::Pi => Self::Pi {
+                provider: pi::PI_PROVIDER.into(),
+                model: pi::PI_MODEL.into(),
+            },
+        }
+    }
+
+    /// A short label naming the model, for the header badge.
+    fn label(&self) -> SharedString {
+        match self {
+            Self::Claude(model) => model.display_name().into(),
+            Self::Pi { model, .. } => model.clone(),
+        }
+    }
+}
+
+/// The state of pi's model catalog while the model picker fills.
+enum PiModelsState {
+    NotLoaded,
+    Loading,
+    Loaded(Vec<PiModel>),
+    Failed(String),
 }
 
 /// A conversation's running agent session, whichever backend drives it.
@@ -126,6 +168,8 @@ struct Conversation {
     messages: Vec<Message>,
     /// Which coding agent the conversation runs when it starts.
     agent_kind: AgentKind,
+    /// The model that agent runs when the conversation starts.
+    model: AgentModel,
     /// The conversation's agent session, started with its first prompt.
     agent: Option<Backend>,
     /// Assistant text accumulating for the turn in progress.
@@ -155,6 +199,7 @@ impl Conversation {
             workdir: Workdir::Project,
             messages,
             agent_kind: AgentKind::Claude,
+            model: AgentModel::default_for(AgentKind::Claude),
             agent: None,
             streaming: None,
             scroll_handle: ScrollHandle::new(),
@@ -391,6 +436,8 @@ pub struct Workspace {
     selected: Option<Selection>,
     /// Numbers the mock worktree branches.
     worktree_count: usize,
+    /// pi's model catalog, filled lazily when a conversation picks pi.
+    pi_models: PiModelsState,
 }
 
 impl Workspace {
@@ -402,6 +449,7 @@ impl Workspace {
                 conversation: 0,
             }),
             worktree_count: 0,
+            pi_models: PiModelsState::NotLoaded,
         };
         if let Some(conversation) = workspace.selected_conversation() {
             conversation.scroll_handle.scroll_to_bottom();
@@ -468,11 +516,21 @@ impl Workspace {
             let path = conversation.path(project).to_path_buf();
             let (started, rx) = match conversation.agent_kind {
                 AgentKind::Claude => {
-                    let (session, rx) = ClaudeSession::start(&path);
+                    let model = match &conversation.model {
+                        AgentModel::Claude(model) => model.clone(),
+                        _ => ClaudeModel::Sonnet,
+                    };
+                    let (session, rx) = ClaudeSession::start(&path, model);
                     (Backend::Claude(session), AgentStream::Claude(rx))
                 }
                 AgentKind::Pi => {
-                    let (session, rx) = PiSession::start(&path);
+                    let (provider, model) = match &conversation.model {
+                        AgentModel::Pi { provider, model } => {
+                            (provider.to_string(), model.to_string())
+                        }
+                        _ => (pi::PI_PROVIDER.to_string(), pi::PI_MODEL.to_string()),
+                    };
+                    let (session, rx) = PiSession::start(&path, &provider, &model);
                     (Backend::Pi(session), AgentStream::Pi(rx))
                 }
             };
@@ -744,8 +802,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Lets a conversation that hasn't started choose its coding agent.
-    fn set_agent(&mut self, selection: Selection, kind: AgentKind, cx: &mut Context<Self>) {
+    /// Lets a conversation that hasn't started choose its coding agent, and
+    /// resets its model to that agent's default.
+    fn set_agent(
+        &mut self,
+        selection: Selection,
+        kind: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project) = self.projects.get(selection.project) else {
             return;
         };
@@ -755,8 +820,60 @@ impl Workspace {
         if !conversation.messages.is_empty() || kind == conversation.agent_kind {
             return;
         }
-        self.projects[selection.project].conversations[selection.conversation].agent_kind = kind;
+        {
+            let conversation =
+                &mut self.projects[selection.project].conversations[selection.conversation];
+            conversation.agent_kind = kind;
+            conversation.model = AgentModel::default_for(kind);
+        }
         cx.notify();
+        if kind == AgentKind::Pi {
+            // A previous failed load is worth another try when pi is picked
+            // again.
+            if matches!(self.pi_models, PiModelsState::Failed(_)) {
+                self.pi_models = PiModelsState::NotLoaded;
+            }
+            self.ensure_pi_models_loaded(window, cx);
+        }
+    }
+
+    /// Lets a conversation that hasn't started choose the model its agent
+    /// runs.
+    fn set_model(&mut self, selection: Selection, model: AgentModel, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.get(selection.project) else {
+            return;
+        };
+        let Some(conversation) = project.conversations.get(selection.conversation) else {
+            return;
+        };
+        if !conversation.messages.is_empty() || model == conversation.model {
+            return;
+        }
+        self.projects[selection.project].conversations[selection.conversation].model = model;
+        cx.notify();
+    }
+
+    /// Fills pi's model catalog once, on a background task, the first time
+    /// the model picker needs it.
+    fn ensure_pi_models_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.pi_models, PiModelsState::NotLoaded) {
+            return;
+        }
+        self.pi_models = PiModelsState::Loading;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut results = pi::list_models();
+            let state = match results.recv().await {
+                Some(Ok(models)) => PiModelsState::Loaded(models),
+                Some(Err(err)) => PiModelsState::Failed(err),
+                None => PiModelsState::Failed("pi stopped answering while listing models".into()),
+            };
+            this.update(cx, |this, cx| {
+                this.pi_models = state;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn toggle_project(&mut self, project: usize, cx: &mut Context<Self>) {
@@ -999,7 +1116,7 @@ impl Workspace {
         let agent_badge = conversation.agent.as_ref().map(|_| {
             div()
                 .flex_none()
-                .max_w(px(120.))
+                .max_w(px(220.))
                 .truncate()
                 .px_2()
                 .py_0p5()
@@ -1010,7 +1127,11 @@ impl Workspace {
                     AgentKind::Pi => rgb(0xa6e3a1),
                 })
                 .bg(rgb(0x181825))
-                .child(conversation.agent_kind.label())
+                .child(format!(
+                    "{} · {}",
+                    conversation.agent_kind.label(),
+                    conversation.model.label()
+                ))
         });
         let badge = match &conversation.workdir {
             Workdir::Project => div()
@@ -1160,7 +1281,9 @@ impl Workspace {
                         .hover(|style| style.text_color(rgb(0xcdd6f4)))
                 })
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_agent(selection, kind, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_agent(selection, kind, window, cx)
+                }))
         };
 
         div()
@@ -1190,6 +1313,150 @@ impl Workspace {
                         AgentKind::Pi,
                     )),
             )
+    }
+
+    /// Lets a conversation that hasn't started choose the model its agent
+    /// runs. The choices follow the selected agent.
+    fn render_model_picker(
+        &self,
+        selection: Selection,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let options = match conversation.agent_kind {
+            AgentKind::Claude => self.render_claude_model_options(selection, conversation, cx),
+            AgentKind::Pi => self.render_pi_model_options(selection, conversation, cx),
+        };
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .text_xs()
+            .child(div().flex_none().pt_1().text_color(rgb(0x6c7086)).child("Model"))
+            .child(div().flex_1().min_w_0().child(options))
+            .into_any_element()
+    }
+
+    /// The Claude models offered in the picker, floating aliases first.
+    fn claude_model_choices() -> [ClaudeModel; 8] {
+        [
+            ClaudeModel::Sonnet,
+            ClaudeModel::Opus,
+            ClaudeModel::Haiku,
+            ClaudeModel::Fable,
+            ClaudeModel::Best,
+            ClaudeModel::OpusPlan,
+            ClaudeModel::Sonnet1m,
+            ClaudeModel::Opus1m,
+        ]
+    }
+
+    fn render_claude_model_options(
+        &self,
+        selection: Selection,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = match &conversation.model {
+            AgentModel::Claude(model) => Some(model.clone()),
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(
+                Self::claude_model_choices()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, model)| {
+                        let active = current.as_ref() == Some(&model);
+                        let choice = AgentModel::Claude(model.clone());
+                        div()
+                            .id(("claude-model", ix))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(active, |this| this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)))
+                            .when(!active, |this| {
+                                this.text_color(rgb(0x9399b2))
+                                    .hover(|style| style.text_color(rgb(0xcdd6f4)))
+                            })
+                            .child(SharedString::from(model.display_name()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_model(selection, choice.clone(), cx)
+                            }))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_pi_model_options(
+        &self,
+        selection: Selection,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match &self.pi_models {
+            PiModelsState::NotLoaded | PiModelsState::Loading => div()
+                .text_sm()
+                .text_color(rgb(0x6c7086))
+                .child("Loading models…")
+                .into_any_element(),
+            PiModelsState::Failed(err) => div()
+                .text_sm()
+                .text_color(rgb(0xf38ba8))
+                .child(format!("Couldn't load pi's models: {err}"))
+                .into_any_element(),
+            PiModelsState::Loaded(models) => {
+                let current = match &conversation.model {
+                    AgentModel::Pi { provider, model } => Some((provider.clone(), model.clone())),
+                    _ => None,
+                };
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(
+                        models.iter().enumerate().map(|(ix, model)| {
+                            let active = current.as_ref().is_some_and(|(sel_provider, sel_model)| {
+                                let sel_provider: &str = sel_provider;
+                                let sel_model: &str = sel_model;
+                                sel_provider == model.provider.as_str()
+                                    && sel_model == model.id.as_str()
+                            });
+                            let choice = AgentModel::Pi {
+                                provider: model.provider.clone().into(),
+                                model: model.id.clone().into(),
+                            };
+                            let label = if model.name.trim().is_empty() {
+                                model.id.clone()
+                            } else {
+                                model.name.clone()
+                            };
+                            div()
+                                .id(("pi-model", ix))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(active, |this| {
+                                    this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
+                                })
+                                .when(!active, |this| {
+                                    this.text_color(rgb(0x9399b2))
+                                        .hover(|style| style.text_color(rgb(0xcdd6f4)))
+                                })
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_model(selection, choice.clone(), cx)
+                                }))
+                        }),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_conversation(conversation: &Conversation) -> impl IntoElement {
@@ -1275,6 +1542,7 @@ impl Render for Workspace {
                                     .max_w(px(CONTENT_MAX_WIDTH))
                                     .child(prompt)
                                     .child(self.render_agent_picker(selection, conversation, cx))
+                                    .child(self.render_model_picker(selection, conversation, cx))
                                     .child(self.render_workdir_picker(selection, conversation, cx)),
                             ),
                     )

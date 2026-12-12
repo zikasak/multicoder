@@ -13,6 +13,8 @@ claude-codes = { version = "2", default-features = false, features = ["types", "
 pi-codes = { version = "1", default-features = false, features = ["types", "async-client"] }
 tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+# Parses pi's `get_available_models` RPC payload for the model picker.
+serde_json = "1"
 
 # GPUI is slow to render unoptimized; build dependencies with optimizations
 # even in dev builds so scrolling and typing stay fluid.
