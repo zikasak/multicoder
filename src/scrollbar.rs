@@ -3,24 +3,103 @@
 //! Place it absolutely over the right edge of a scroll container that tracks
 //! the same handle. It hides itself when the content fits, and supports
 //! dragging the thumb, clicking the track to jump, and wheel scrolling.
+//!
+//! It also smooths mouse-wheel scrolling of the container: wheel notches
+//! glide to their destination instead of jumping. Trackpad scrolling is
+//! already continuous and is left to the container.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle,
-    Style, Window, fill, point, prelude::*, px, relative, rgb, size,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta,
+    ScrollEvent, ScrollHandle, Style, Window, fill, point, prelude::*, px, relative, rgb, size,
 };
 
 const MIN_THUMB_HEIGHT: Pixels = px(24.);
 const TRACK_INSET_Y: Pixels = px(4.);
 const THUMB_WIDTH: Pixels = px(6.);
+/// Time constant of the wheel-scroll easing: after this long, about 63% of
+/// the remaining distance has been covered.
+const SMOOTH_SCROLL_TAU_SECS: f32 = 0.05;
 
-/// Drag state that must persist across frames. Keep one per scrollbar.
+/// State that must persist across frames. Keep one per scrollbar.
 #[derive(Clone, Default)]
 pub struct ScrollbarState {
     /// While dragging: the pointer's distance from the top of the thumb.
     drag_anchor: Rc<Cell<Option<Pixels>>>,
+    smooth_scroll: Rc<RefCell<Option<SmoothScroll>>>,
+}
+
+/// An in-flight wheel scroll easing toward `target`.
+struct SmoothScroll {
+    target: Pixels,
+    /// The offset this animation last set. If the handle's offset differs,
+    /// something else scrolled (trackpad, thumb drag, autoscroll) and the
+    /// animation yields to it.
+    last_offset: Pixels,
+    last_tick: Instant,
+}
+
+impl ScrollbarState {
+    /// Moves the animation one frame closer to its target. Returns whether
+    /// it still has distance to cover.
+    fn advance_smooth_scroll(&self, handle: &ScrollHandle, max_offset: Pixels) -> bool {
+        let mut slot = self.smooth_scroll.borrow_mut();
+        let Some(anim) = slot.as_mut() else {
+            return false;
+        };
+        let offset = handle.offset();
+        if offset.y != anim.last_offset {
+            *slot = None;
+            return false;
+        }
+
+        let now = Instant::now();
+        let elapsed = (now - anim.last_tick).as_secs_f32();
+        let target = anim.target.min(px(0.)).max(-max_offset);
+        let progress = 1. - (-elapsed / SMOOTH_SCROLL_TAU_SECS).exp();
+        let mut next = offset.y + (target - offset.y) * progress;
+        let done = (target - next).abs() < px(0.5);
+        if done {
+            next = target;
+        }
+        handle.set_offset(point(offset.x, next));
+
+        if done {
+            *slot = None;
+        } else {
+            anim.target = target;
+            anim.last_offset = next;
+            anim.last_tick = now;
+        }
+        !done
+    }
+
+    /// Retargets the animation by `delta`, starting one if needed.
+    fn smooth_scroll_by(&self, handle: &ScrollHandle, max_offset: Pixels, delta: Pixels) {
+        let offset = handle.offset().y;
+        let mut slot = self.smooth_scroll.borrow_mut();
+        // Keep accumulating notches while an animation is still on track.
+        let base = match slot.as_ref() {
+            Some(anim) if anim.last_offset == offset => anim.target,
+            _ => offset,
+        };
+        let target = (base + delta).min(px(0.)).max(-max_offset);
+        let last_tick = match slot.as_ref() {
+            Some(anim) if anim.last_offset == offset => anim.last_tick,
+            _ => Instant::now(),
+        };
+        *slot = Some(SmoothScroll {
+            target,
+            last_offset: offset,
+            last_tick,
+        });
+    }
 }
 
 pub struct Scrollbar {
@@ -144,10 +223,40 @@ impl Element for Scrollbar {
             max_offset,
         }) = prepaint.take()
         else {
-            // Content fits: make sure a stale drag doesn't linger.
+            // Content fits: make sure a stale drag or animation doesn't linger.
             self.state.drag_anchor.set(None);
+            self.state.smooth_scroll.borrow_mut().take();
             return;
         };
+
+        // The thumb above was placed for this frame's content offset; step
+        // the animation afterwards so the next frame shows both moved together.
+        if self.state.advance_smooth_scroll(&self.handle, max_offset) {
+            window.request_animation_frame();
+        }
+
+        // Intercept wheel notches over the content before the container
+        // applies them as an instant jump.
+        window.on_mouse_event({
+            let handle = self.handle.clone();
+            let state = self.state.clone();
+            let line_height = window.line_height();
+            move |event: &ScrollEvent, phase, window, cx| {
+                let ScrollDelta::Lines(lines) = event.delta else {
+                    return;
+                };
+                if phase != DispatchPhase::Capture
+                    || lines.y == 0.
+                    || lines.x != 0.
+                    || !handle.bounds().contains(&event.position)
+                {
+                    return;
+                }
+                state.smooth_scroll_by(&handle, max_offset, line_height * lines.y);
+                cx.stop_propagation();
+                window.refresh();
+            }
+        });
 
         window.set_cursor_style(CursorStyle::Arrow, &hitbox);
 
