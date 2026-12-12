@@ -1,12 +1,14 @@
 //! Wires the [`claude-codes`](https://github.com/meawoppl/rust-code-agent-sdks)
 //! async client into the app: one long-lived Claude Code session per
-//! conversation, driven on a dedicated tokio runtime and streamed back to the
-//! UI over channels.
+//! conversation, driven on a dedicated tokio runtime thread and streamed back
+//! to the UI over channels.
 //!
 //! GPUI polls spawned futures on the main thread, so the CLI client never runs
-//! there. The session task owns the [`AsyncClient`] and pushes [`ClaudeEvent`]s
-//! through an unbounded channel; the UI task awaits them with `recv().await`,
-//! which yields at await points instead of blocking the main thread.
+//! there: the runtime's worker thread owns the session task and drives it
+//! without any `block_on` from the app. The session task owns the
+//! [`AsyncClient`] and pushes [`ClaudeEvent`]s through an unbounded channel;
+//! the UI task awaits them with `recv().await`, which yields at await points
+//! instead of blocking the main thread.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -70,7 +72,12 @@ impl ClaudeSession {
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_current_thread()
+        // Multi-threaded, not current-thread: a current-thread runtime only
+        // polls spawned tasks while a thread drives it with `block_on`, which
+        // production never does — sessions would sit queued and unanswered.
+        // Its worker threads drive `run_session` on their own.
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .expect("could not start the Claude session runtime")
