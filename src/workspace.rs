@@ -3,8 +3,8 @@
 //! below it.
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Window,
+    div, prelude::*, px, rgb,
 };
 
 use crate::scrollbar::{Scrollbar, ScrollbarState};
@@ -33,20 +33,34 @@ struct Conversation {
     messages: Vec<Message>,
     scroll_handle: ScrollHandle,
     scrollbar: ScrollbarState,
+    /// Each conversation keeps its own draft, cursor and selection.
+    prompt: Entity<TextArea>,
 }
 
 impl Conversation {
-    fn new(title: impl Into<SharedString>, messages: Vec<Message>) -> Self {
+    fn new(title: impl Into<SharedString>, messages: Vec<Message>, cx: &mut App) -> Self {
+        // Keep the prompt from crowding out the conversation above it.
+        let max_height = if messages.is_empty() {
+            PROMPT_MAX_HEIGHT_ALONE
+        } else {
+            PROMPT_MAX_HEIGHT_WITH_CONVERSATION
+        };
+        let prompt = cx.new(|cx| {
+            let mut prompt = TextArea::new("Describe what you want to build…", cx);
+            prompt.set_max_height_fraction(max_height, cx);
+            prompt
+        });
         Self {
             title: title.into(),
             messages,
             scroll_handle: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
+            prompt,
         }
     }
 
-    fn untitled() -> Self {
-        Self::new("New conversation", Vec::new())
+    fn untitled(cx: &mut App) -> Self {
+        Self::new("New conversation", Vec::new(), cx)
     }
 }
 
@@ -137,12 +151,16 @@ fn mock_conversation() -> Vec<Message> {
 }
 
 /// Mock projects and conversations until they are persisted.
-fn mock_projects() -> Vec<Project> {
+fn mock_projects(cx: &mut App) -> Vec<Project> {
     vec![
         Project::new(
             "multicoder",
             vec![
-                Conversation::new("Workspace shell and conversation view", mock_conversation()),
+                Conversation::new(
+                    "Workspace shell and conversation view",
+                    mock_conversation(),
+                    cx,
+                ),
                 Conversation::new(
                     "Quit when the last window closes",
                     messages(&[
@@ -156,6 +174,7 @@ fn mock_projects() -> Vec<Project> {
                              and bound cmd-q to a Quit action so the shortcut works too.",
                         ),
                     ]),
+                    cx,
                 ),
                 Conversation::new(
                     "Project scaffold",
@@ -167,6 +186,7 @@ fn mock_projects() -> Vec<Project> {
                              even in dev so rendering stays smooth.",
                         ),
                     ]),
+                    cx,
                 ),
             ],
         ),
@@ -185,35 +205,33 @@ fn mock_projects() -> Vec<Project> {
                          Keep each project's conversations together and switch between them without losing your place.",
                     ),
                 ]),
+                cx,
             )],
         ),
-        Project::new("api-server", vec![Conversation::untitled()]),
-        Project::new("cli-tools", vec![Conversation::untitled()]),
+        Project::new("api-server", vec![Conversation::untitled(cx)]),
+        Project::new("cli-tools", vec![Conversation::untitled(cx)]),
     ]
 }
 
 pub struct Workspace {
     projects: Vec<Project>,
     selected: Option<Selection>,
-    prompt: Entity<TextArea>,
     untitled_count: usize,
 }
 
 impl Workspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let mut workspace = Self {
-            projects: mock_projects(),
-            selected: None,
-            prompt: cx.new(|cx| TextArea::new("Describe what you want to build…", cx)),
-            untitled_count: 0,
-        };
-        workspace.select(
-            Selection {
+        let workspace = Self {
+            projects: mock_projects(cx),
+            selected: Some(Selection {
                 project: 0,
                 conversation: 0,
-            },
-            cx,
-        );
+            }),
+            untitled_count: 0,
+        };
+        if let Some(conversation) = workspace.selected_conversation() {
+            conversation.scroll_handle.scroll_to_bottom();
+        }
         workspace
     }
 
@@ -224,38 +242,31 @@ impl Workspace {
             .get(selection.conversation)
     }
 
-    /// The selected conversation, if it has any history.
-    fn selected_history(&self) -> Option<&Conversation> {
+    fn selected_conversation(&self) -> Option<&Conversation> {
         self.selected
             .and_then(|selection| self.conversation(selection))
-            .filter(|conversation| !conversation.messages.is_empty())
     }
 
-    fn select(&mut self, selection: Selection, cx: &mut Context<Self>) {
-        if self.selected == Some(selection) {
-            return;
-        }
+    /// Shows the conversation and moves typing focus to its prompt.
+    fn select(&mut self, selection: Selection, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conversation) = self.conversation(selection) else {
             return;
         };
-        // Conversations open at their most recent message.
-        conversation.scroll_handle.scroll_to_bottom();
-        self.selected = Some(selection);
-
-        // Keep the prompt from crowding out the conversation above it.
-        let fraction = if self.selected_history().is_some() {
-            PROMPT_MAX_HEIGHT_WITH_CONVERSATION
-        } else {
-            PROMPT_MAX_HEIGHT_ALONE
-        };
-        self.prompt.update(cx, |prompt, cx| {
-            prompt.set_max_height_fraction(fraction, cx)
-        });
-        cx.notify();
+        if self.selected != Some(selection) {
+            // Conversations open at their most recent message.
+            conversation.scroll_handle.scroll_to_bottom();
+            self.selected = Some(selection);
+            cx.notify();
+        }
+        if let Some(focus) = self.prompt_focus_handle(cx) {
+            window.focus(&focus, cx);
+        }
     }
 
-    pub fn prompt_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
-        self.prompt.focus_handle(cx)
+    /// The selected conversation's prompt.
+    pub fn prompt_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        self.selected_conversation()
+            .map(|conversation| conversation.prompt.focus_handle(cx))
     }
 
     fn create_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,7 +276,7 @@ impl Workspace {
             n => format!("Untitled project {n}"),
         };
         self.projects
-            .insert(0, Project::new(name, vec![Conversation::untitled()]));
+            .insert(0, Project::new(name, vec![Conversation::untitled(cx)]));
         if let Some(selected) = &mut self.selected {
             selected.project += 1;
         }
@@ -274,16 +285,20 @@ impl Workspace {
                 project: 0,
                 conversation: 0,
             },
+            window,
             cx,
         );
-        window.focus(&self.prompt_focus_handle(cx), cx);
     }
 
     fn create_conversation(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if project >= self.projects.len() {
+            return;
+        }
+        let conversation = Conversation::untitled(cx);
         let Some(target) = self.projects.get_mut(project) else {
             return;
         };
-        target.conversations.insert(0, Conversation::untitled());
+        target.conversations.insert(0, conversation);
         target.expanded = true;
         if let Some(selected) = &mut self.selected
             && selected.project == project
@@ -295,9 +310,9 @@ impl Workspace {
                 project,
                 conversation: 0,
             },
+            window,
             cx,
         );
-        window.focus(&self.prompt_focus_handle(cx), cx);
     }
 
     fn toggle_project(&mut self, project: usize, cx: &mut Context<Self>) {
@@ -395,7 +410,9 @@ impl Workspace {
                                     .hover(|style| style.bg(rgb(0x1e1e2e)))
                             })
                             .child(conversation.title.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| this.select(selection, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select(selection, window, cx)
+                            }))
                     }),
             )
         });
@@ -542,7 +559,13 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main = match self.selected_history() {
+        let history = self
+            .selected_conversation()
+            .filter(|conversation| !conversation.messages.is_empty());
+        let prompt = self
+            .selected_conversation()
+            .map(|conversation| conversation.prompt.clone());
+        let main = match history {
             // With history: the conversation scrolls, the prompt stays pinned below.
             Some(conversation) => div()
                 .flex()
@@ -557,7 +580,7 @@ impl Render for Workspace {
                             .mx_auto()
                             .w_full()
                             .max_w(px(CONTENT_MAX_WIDTH))
-                            .child(self.prompt.clone()),
+                            .children(prompt),
                     ),
                 ),
             // New conversation: just the prompt, centered.
@@ -569,12 +592,7 @@ impl Render for Workspace {
                 .items_center()
                 .justify_center()
                 .p_8()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(CONTENT_MAX_WIDTH))
-                        .child(self.prompt.clone()),
-                ),
+                .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).children(prompt)),
         };
 
         div()
