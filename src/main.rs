@@ -1,3 +1,4 @@
+mod claude;
 mod scrollbar;
 mod text_area;
 mod workspace;

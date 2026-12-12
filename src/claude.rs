@@ -1,0 +1,245 @@
+//! Wires the [`claude-codes`](https://github.com/meawoppl/rust-code-agent-sdks)
+//! async client into the app: one long-lived Claude Code session per
+//! conversation, driven on a dedicated tokio runtime thread and streamed back
+//! to the UI over channels.
+//!
+//! GPUI polls spawned futures on the main thread, so the CLI client never runs
+//! there: the runtime's worker thread owns the session task and drives it
+//! without any `block_on` from the app. The session task owns the
+//! [`AsyncClient`] and pushes [`ClaudeEvent`]s through an unbounded channel;
+//! the UI task awaits them with `recv().await`, which yields at await points
+//! instead of blocking the main thread.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use claude_codes::io::{ContentDelta, StreamEvent};
+use claude_codes::{AsyncClient, ClaudeCliBuilder, ClaudeOutput};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// What a conversation's Claude session streams back to the UI.
+#[derive(Debug)]
+pub enum ClaudeEvent {
+    /// The session began answering a prompt; any previous turn's text is
+    /// now final.
+    TurnStart,
+    /// Incremental assistant text for the turn in progress.
+    Delta(String),
+    /// The CLI finished the turn with its `result` frame.
+    TurnDone,
+    /// The session could not carry the turn; the UI shows this as an error.
+    Failed(String),
+}
+
+/// A conversation's handle onto its Claude session. Cheap to clone: the
+/// payload is a channel sender.
+#[derive(Clone)]
+pub struct ClaudeSession {
+    /// Matches streamed events back to the conversation that owns them.
+    pub id: usize,
+    prompts: mpsc::UnboundedSender<String>,
+}
+
+impl ClaudeSession {
+    /// Starts a session whose agent works in `workdir`. The CLI process
+    /// spawns lazily, on the first prompt. Returns the handle plus the event
+    /// stream for the UI to listen on.
+    pub fn start(workdir: &Path) -> (Self, mpsc::UnboundedReceiver<ClaudeEvent>) {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let workdir = workdir.to_path_buf();
+        runtime().spawn(run_session(workdir, prompts_rx, events_tx));
+        (
+            Self {
+                id,
+                prompts: prompts_tx,
+            },
+            events_rx,
+        )
+    }
+
+    /// Queues the next prompt. Prompts arriving while a turn is running wait
+    /// in the channel; the session answers them in order.
+    pub fn send(&self, text: &str) {
+        let _ = self.prompts.send(text.to_string());
+    }
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        // Multi-threaded, not current-thread: a current-thread runtime only
+        // polls spawned tasks while a thread drives it with `block_on`, which
+        // production never does — sessions would sit queued and unanswered.
+        // Its worker threads drive `run_session` on their own.
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("could not start the Claude session runtime")
+    })
+}
+
+/// Owns the session's CLI process for the conversation's lifetime. Ends —
+/// and takes the process down with it — when the UI drops the conversation,
+/// closing the prompt channel.
+async fn run_session(
+    workdir: PathBuf,
+    mut prompts: mpsc::UnboundedReceiver<String>,
+    events: mpsc::UnboundedSender<ClaudeEvent>,
+) {
+    let mut session: Option<(AsyncClient, Uuid)> = None;
+    while let Some(prompt) = prompts.recv().await {
+        // Reuse the CLI when it is still alive; otherwise start a fresh
+        // session, so a crash or a failed start doesn't silence the
+        // conversation.
+        let mut restart = true;
+        if let Some((client, _)) = session.as_mut() {
+            restart = !client.is_alive();
+        }
+        let (mut client, session_uuid) = if restart {
+            match start_client(&workdir).await {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = events.send(ClaudeEvent::Failed(err));
+                    continue;
+                }
+            }
+        } else {
+            session.take().expect("checked above")
+        };
+
+        let _ = events.send(ClaudeEvent::TurnStart);
+        let healthy = run_turn(&mut client, session_uuid, &prompt, &events).await;
+        if healthy {
+            session = Some((client, session_uuid));
+        }
+        // Otherwise the client drops here and its `Drop` kills the CLI.
+    }
+    if let Some((client, _)) = session {
+        let _ = client.shutdown().await;
+    }
+}
+
+/// Spawns the CLI in `workdir` and pairs it with the session id its turns are
+/// stamped with.
+async fn start_client(workdir: &Path) -> Result<(AsyncClient, Uuid), String> {
+    if !workdir.exists() {
+        return Err(format!(
+            "Claude couldn't start: the folder {} doesn't exist.",
+            workdir.display()
+        ));
+    }
+    let session_uuid = Uuid::new_v4();
+    let builder = ClaudeCliBuilder::new()
+        .working_directory(workdir)
+        .include_partial_messages(true);
+    match AsyncClient::from_builder(builder).await {
+        Ok(client) => Ok((client, session_uuid)),
+        Err(err) => Err(format!("Claude couldn't start: {err}")),
+    }
+}
+
+/// Streams one turn's replies until the CLI's `result` frame. Returns whether
+/// the session is still healthy afterwards.
+///
+/// Text arrives token by token as `stream_event` deltas. The complete
+/// `assistant` frames that duplicate them — and carry subagent narration,
+/// which doesn't stream — are skipped, so the live deltas are the only text
+/// source. Tool activity is not shown yet.
+async fn run_turn(
+    client: &mut AsyncClient,
+    session_uuid: Uuid,
+    prompt: &str,
+    events: &mpsc::UnboundedSender<ClaudeEvent>,
+) -> bool {
+    let mut stream = match client.query_stream_with_session(prompt, session_uuid).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = events.send(ClaudeEvent::Failed(format!(
+                "Claude couldn't answer: {err}"
+            )));
+            return false;
+        }
+    };
+    while let Some(output) = stream.next().await {
+        match output {
+            Ok(ClaudeOutput::StreamEvent(frame)) => {
+                if let StreamEvent::ContentBlockDelta(delta) = &frame.event {
+                    if let ContentDelta::Text(text) = &delta.delta {
+                        let _ = events.send(ClaudeEvent::Delta(text.text.clone()));
+                    }
+                }
+            }
+            Ok(ClaudeOutput::Result(_)) => {
+                let _ = events.send(ClaudeEvent::TurnDone);
+                return true;
+            }
+            Ok(ClaudeOutput::Error(err)) => {
+                let _ = events.send(ClaudeEvent::Failed(format!(
+                    "Claude hit an error: {}",
+                    err.error.message
+                )));
+                // The CLI still closes the turn; keep reading to its result.
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let _ = events.send(ClaudeEvent::Failed(format!(
+                    "Claude stopped answering: {err}"
+                )));
+                return false;
+            }
+        }
+    }
+    let _ = events.send(ClaudeEvent::Failed("The Claude session ended.".into()));
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Live smoke test: drives one real turn against the installed Claude
+    /// CLI (needs `claude` on PATH and a signed-in account). Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn session_answers_a_prompt() {
+        let dir =
+            std::env::temp_dir().join(format!("multicoder-claude-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (session, mut events) = ClaudeSession::start(&dir);
+        session.send("Reply with exactly one word: pong");
+
+        let (text, done) = runtime().block_on(async {
+            let mut text = String::new();
+            let mut done = false;
+            while let Some(event) = events.recv().await {
+                match event {
+                    ClaudeEvent::Delta(delta) => text.push_str(&delta),
+                    ClaudeEvent::TurnDone => {
+                        done = true;
+                        break;
+                    }
+                    ClaudeEvent::Failed(err) => panic!("session failed: {err}"),
+                    ClaudeEvent::TurnStart => {}
+                }
+            }
+            (text, done)
+        });
+        // Dropping the session closes the prompt channel; the task takes the
+        // CLI down with it.
+        drop(session);
+
+        assert!(done, "the turn never completed");
+        assert!(
+            text.to_lowercase().contains("pong"),
+            "no pong in the reply: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

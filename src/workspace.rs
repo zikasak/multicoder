@@ -8,7 +8,9 @@ use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, ScrollHandle,
     SharedString, Window, div, prelude::*, px, rgb,
 };
+use tokio::sync::mpsc;
 
+use crate::claude::{ClaudeEvent, ClaudeSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::text_area::{Submitted, TextArea};
 
@@ -45,6 +47,10 @@ struct Conversation {
     title: SharedString,
     workdir: Workdir,
     messages: Vec<Message>,
+    /// The conversation's Claude Code session, started with its first prompt.
+    claude: Option<ClaudeSession>,
+    /// Assistant text accumulating for the turn in progress.
+    streaming: Option<String>,
     scroll_handle: ScrollHandle,
     scrollbar: ScrollbarState,
     /// Each conversation keeps its own draft, cursor and selection.
@@ -69,6 +75,8 @@ impl Conversation {
             title: title.into(),
             workdir: Workdir::Project,
             messages,
+            claude: None,
+            streaming: None,
             scroll_handle: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
             prompt,
@@ -371,6 +379,19 @@ impl Workspace {
             text: text.to_string().into(),
         });
         conversation.scroll_handle.scroll_to_bottom();
+
+        // The conversation's Claude session starts with its first prompt and
+        // lives on for the later ones.
+        let mut session = conversation.claude.clone();
+        let mut events = None;
+        if session.is_none() {
+            let path = conversation.path(project).to_path_buf();
+            let (started, rx) = ClaudeSession::start(&path);
+            session = Some(started.clone());
+            conversation.claude = Some(started);
+            events = Some(rx);
+        }
+
         // The most recently active conversation moves to the top.
         project.conversations.insert(0, conversation);
         if let Some(selected) = &mut self.selected
@@ -383,6 +404,99 @@ impl Workspace {
             }
         }
         cx.notify();
+
+        if let (Some(rx), Some(session)) = (events, session.as_ref()) {
+            self.watch_claude(session.id, rx, window, cx);
+        }
+        if let Some(session) = session {
+            session.send(text);
+        }
+    }
+
+    /// Folds a conversation's Claude events into its messages until the
+    /// conversation — and the CLI process behind it — goes away.
+    fn watch_claude(
+        &mut self,
+        session_id: usize,
+        mut events: mpsc::UnboundedReceiver<ClaudeEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |workspace, cx| {
+            while let Some(event) = events.recv().await {
+                if workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.apply_claude_event(session_id, event, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_claude_event(
+        &mut self,
+        session_id: usize,
+        event: ClaudeEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self
+            .projects
+            .iter_mut()
+            .flat_map(|project| project.conversations.iter_mut())
+            .find(|conversation| {
+                conversation
+                    .claude
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+            })
+        else {
+            return;
+        };
+        match event {
+            ClaudeEvent::TurnStart => {
+                Self::finalize_streaming(conversation);
+                conversation.streaming = Some(String::new());
+            }
+            ClaudeEvent::Delta(text) => {
+                conversation
+                    .streaming
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
+                conversation.scroll_handle.scroll_to_bottom();
+            }
+            ClaudeEvent::TurnDone => {
+                Self::finalize_streaming(conversation);
+                conversation.streaming = None;
+                conversation.scroll_handle.scroll_to_bottom();
+            }
+            ClaudeEvent::Failed(message) => {
+                Self::finalize_streaming(conversation);
+                conversation.streaming = None;
+                conversation.messages.push(Message {
+                    role: Role::Assistant,
+                    text: format!("⚠️ {message}").into(),
+                });
+                conversation.scroll_handle.scroll_to_bottom();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Moves the text accumulated for the turn in progress into the
+    /// conversation's history.
+    fn finalize_streaming(conversation: &mut Conversation) {
+        if let Some(text) = conversation.streaming.take() {
+            if !text.trim().is_empty() {
+                conversation.messages.push(Message {
+                    role: Role::Assistant,
+                    text: text.into(),
+                });
+            }
+        }
     }
 
     fn conversation(&self, selection: Selection) -> Option<&Conversation> {
@@ -739,19 +853,37 @@ impl Workspace {
                         .child(message.text.clone()),
                 )
                 .into_any_element(),
-            Role::Assistant => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .text_color(rgb(0xbac2de))
-                .children(
-                    message
-                        .text
-                        .split("\n\n")
-                        .map(|paragraph| div().child(SharedString::from(paragraph.to_string()))),
-                )
-                .into_any_element(),
+            Role::Assistant => Self::render_assistant_text(&message.text),
         }
+    }
+
+    /// Assistant text split into paragraphs, shared by finished messages and
+    /// the turn still streaming.
+    fn render_assistant_text(text: &str) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .text_color(rgb(0xbac2de))
+            .children(
+                text.split("\n\n")
+                    .map(|paragraph| div().child(SharedString::from(paragraph.to_string()))),
+            )
+            .into_any_element()
+    }
+
+    /// The turn still streaming, rendered below the finished messages.
+    fn render_streaming(conversation: &Conversation) -> Option<AnyElement> {
+        let streaming = conversation.streaming.as_ref()?;
+        Some(if streaming.trim().is_empty() {
+            div()
+                .text_sm()
+                .text_color(rgb(0x6c7086))
+                .child("Claude is working…")
+                .into_any_element()
+        } else {
+            Self::render_assistant_text(streaming)
+        })
     }
 
     /// Title bar of the main area: what the conversation is and where its agent works.
@@ -907,7 +1039,13 @@ impl Workspace {
                             .gap_6()
                             .text_size(px(15.))
                             .line_height(px(22.))
-                            .children(conversation.messages.iter().map(Self::render_message)),
+                            .children(
+                                conversation
+                                    .messages
+                                    .iter()
+                                    .map(Self::render_message)
+                                    .chain(Self::render_streaming(conversation)),
+                            ),
                     ),
             )
             .child(
