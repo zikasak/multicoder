@@ -36,6 +36,8 @@ pub struct PiModel {
     pub id: String,
     /// The model's display name.
     pub name: String,
+    /// Whether the model reasons, and so accepts thinking levels.
+    pub reasoning: bool,
 }
 
 /// Lists the models pi can run across its configured providers. Spawns a
@@ -84,6 +86,10 @@ async fn fetch_models() -> Result<Vec<PiModel>, String> {
                         provider: model.get("provider")?.as_str()?.to_string(),
                         id: model.get("id")?.as_str()?.to_string(),
                         name: model.get("name")?.as_str()?.to_string(),
+                        reasoning: model
+                            .get("reasoning")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     })
                 })
                 .collect()
@@ -118,13 +124,14 @@ pub struct PiSession {
 
 impl PiSession {
     /// Starts a session whose agent works in `workdir` on the given
-    /// provider and model. The CLI process spawns lazily, on the first
-    /// prompt. Returns the handle plus the event stream for the UI to listen
-    /// on.
+    /// provider and model, at the given pi thinking level. The CLI process
+    /// spawns lazily, on the first prompt. Returns the handle plus the event
+    /// stream for the UI to listen on.
     pub fn start(
         workdir: &Path,
         provider: &str,
         model: &str,
+        thinking: &str,
     ) -> (Self, mpsc::UnboundedReceiver<PiEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -133,7 +140,15 @@ impl PiSession {
         let workdir = workdir.to_path_buf();
         let provider = provider.to_string();
         let model = model.to_string();
-        runtime().spawn(run_session(workdir, provider, model, prompts_rx, events_tx));
+        let thinking = thinking.to_string();
+        runtime().spawn(run_session(
+            workdir,
+            provider,
+            model,
+            thinking,
+            prompts_rx,
+            events_tx,
+        ));
         (
             Self {
                 id,
@@ -185,6 +200,7 @@ async fn run_session(
     workdir: PathBuf,
     provider: String,
     model: String,
+    thinking: String,
     mut prompts: mpsc::UnboundedReceiver<String>,
     events: mpsc::UnboundedSender<PiEvent>,
 ) {
@@ -194,7 +210,7 @@ async fn run_session(
     // broke.
     let mut client: Option<PiRpcClient> = None;
     while let Some(prompt) = prompts.recv().await {
-        answer_prompt(&mut client, &workdir, &provider, &model, &prompt, &events).await;
+        answer_prompt(&mut client, &workdir, &provider, &model, &thinking, &prompt, &events).await;
     }
     if let Some(client) = client {
         let _ = client.shutdown().await;
@@ -212,13 +228,14 @@ async fn answer_prompt(
     workdir: &Path,
     provider: &str,
     model: &str,
+    thinking: &str,
     prompt: &str,
     events: &mpsc::UnboundedSender<PiEvent>,
 ) {
     for attempt in 0..=1 {
         let mut turn_client = match client.take() {
             Some(client) => client,
-            None => match start_client(workdir, provider, model).await {
+            None => match start_client(workdir, provider, model, thinking).await {
                 Ok(client) => client,
                 Err(err) => {
                     let _ = events.send(PiEvent::Failed(err));
@@ -254,7 +271,12 @@ async fn answer_prompt(
 /// chosen `provider`/`model`. The session stays in memory (`--no-session`):
 /// the history lives as long as the process, mirroring how the Claude
 /// session behaves across restarts.
-async fn start_client(workdir: &Path, provider: &str, model: &str) -> Result<PiRpcClient, String> {
+async fn start_client(
+    workdir: &Path,
+    provider: &str,
+    model: &str,
+    thinking: &str,
+) -> Result<PiRpcClient, String> {
     if !workdir.exists() {
         return Err(format!(
             "pi couldn't start: the folder {} doesn't exist.",
@@ -265,6 +287,7 @@ async fn start_client(workdir: &Path, provider: &str, model: &str) -> Result<PiR
         .no_session(true)
         .provider(provider)
         .model(model)
+        .thinking(thinking)
         .working_directory(workdir);
     match PiRpcClient::spawn(builder).await {
         Ok(client) => Ok(client),
@@ -367,7 +390,7 @@ mod tests {
     fn session_answers_a_prompt() {
         let dir = std::env::temp_dir().join(format!("multicoder-pi-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (session, mut events) = PiSession::start(&dir, PI_PROVIDER, PI_MODEL);
+        let (session, mut events) = PiSession::start(&dir, PI_PROVIDER, PI_MODEL, "off");
         session.send("Reply with exactly one word: pong");
 
         let (text, done) = runtime().block_on(async {

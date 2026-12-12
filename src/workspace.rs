@@ -4,17 +4,20 @@
 
 use std::path::{Path, PathBuf};
 
-use claude_codes::ClaudeModel;
+use claude_codes::{ClaudeModel, EffortLevel};
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, ScrollHandle,
-    SharedString, Window, div, prelude::*, px, rgb,
+    SharedString, Window, div, point, prelude::*, px, rgb,
 };
 use tokio::sync::mpsc;
 
 use crate::claude::{ClaudeEvent, ClaudeSession};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
-use crate::text_area::{Submitted, TextArea};
+use crate::text_area::{
+    ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
+    ThinkingEffort, ToggleSelector, model_modal,
+};
 
 const CONTENT_MAX_WIDTH: f32 = 720.;
 const SCROLLBAR_WIDTH: f32 = 12.;
@@ -59,11 +62,15 @@ impl AgentKind {
 #[derive(Clone, PartialEq)]
 enum AgentModel {
     /// A Claude Code model, chosen from the CLI's model list.
-    Claude(ClaudeModel),
+    Claude {
+        model: ClaudeModel,
+        thinking: ThinkingEffort,
+    },
     /// A pi model, named by its provider and model id.
     Pi {
         provider: SharedString,
         model: SharedString,
+        thinking: ThinkingEffort,
     },
 }
 
@@ -71,10 +78,14 @@ impl AgentModel {
     /// The model a freshly created conversation of `kind` runs on.
     fn default_for(kind: AgentKind) -> Self {
         match kind {
-            AgentKind::Claude => Self::Claude(ClaudeModel::Sonnet),
+            AgentKind::Claude => Self::Claude {
+                model: ClaudeModel::Sonnet,
+                thinking: ThinkingEffort::Off,
+            },
             AgentKind::Pi => Self::Pi {
                 provider: pi::PI_PROVIDER.into(),
                 model: pi::PI_MODEL.into(),
+                thinking: ThinkingEffort::Off,
             },
         }
     }
@@ -82,9 +93,71 @@ impl AgentModel {
     /// A short label naming the model, for the header badge.
     fn label(&self) -> SharedString {
         match self {
-            Self::Claude(model) => model.display_name().into(),
+            Self::Claude { model, .. } => model.display_name().into(),
             Self::Pi { model, .. } => model.clone(),
         }
+    }
+
+    /// The thinking effort this model runs with.
+    fn thinking(&self) -> ThinkingEffort {
+        match self {
+            Self::Claude { thinking, .. } | Self::Pi { thinking, .. } => *thinking,
+        }
+    }
+
+    /// The same model with a different thinking effort.
+    fn with_thinking(&self, thinking: ThinkingEffort) -> Self {
+        match self {
+            Self::Claude { model, .. } => Self::Claude {
+                model: model.clone(),
+                thinking,
+            },
+            Self::Pi {
+                provider, model, ..
+            } => Self::Pi {
+                provider: provider.clone(),
+                model: model.clone(),
+                thinking,
+            },
+        }
+    }
+}
+
+/// What the prompt's model selector chip shows for a model: the provider
+/// serving it, its name, and the thinking effort in use.
+fn selector_info(model: &AgentModel) -> (SharedString, SharedString, ThinkingEffort) {
+    match model {
+        AgentModel::Claude { model, thinking } => {
+            ("Claude".into(), model.display_name().into(), *thinking)
+        }
+        AgentModel::Pi {
+            provider,
+            model,
+            thinking,
+        } => (provider.clone(), model.clone(), *thinking),
+    }
+}
+
+/// The Claude CLI effort level for a thinking effort. `Off` leaves the CLI's
+/// default — no extended thinking — in place.
+fn claude_effort(thinking: ThinkingEffort) -> Option<EffortLevel> {
+    match thinking {
+        ThinkingEffort::Off => None,
+        ThinkingEffort::Low => Some(EffortLevel::Low),
+        ThinkingEffort::Medium => Some(EffortLevel::Medium),
+        ThinkingEffort::High => Some(EffortLevel::High),
+        ThinkingEffort::ExtraHigh => Some(EffortLevel::Xhigh),
+    }
+}
+
+/// The pi CLI thinking level for a thinking effort.
+fn pi_thinking_level(thinking: ThinkingEffort) -> &'static str {
+    match thinking {
+        ThinkingEffort::Off => "off",
+        ThinkingEffort::Low => "low",
+        ThinkingEffort::Medium => "medium",
+        ThinkingEffort::High => "high",
+        ThinkingEffort::ExtraHigh => "xhigh",
     }
 }
 
@@ -194,12 +267,17 @@ impl Conversation {
             prompt.set_submittable(true, cx);
             prompt
         });
+        let model = AgentModel::default_for(AgentKind::Claude);
+        let (provider, name, thinking) = selector_info(&model);
+        prompt.update(cx, |prompt, cx| {
+            prompt.set_selector_info(provider, name, thinking, true, cx)
+        });
         Self {
             title: title.into(),
             workdir: Workdir::Project,
             messages,
             agent_kind: AgentKind::Claude,
-            model: AgentModel::default_for(AgentKind::Claude),
+            model,
             agent: None,
             streaming: None,
             scroll_handle: ScrollHandle::new(),
@@ -284,6 +362,15 @@ fn display_path(path: &Path) -> SharedString {
         Ok(rest) => format!("~/{}", rest.display()).into(),
         Err(_) => path.display().to_string().into(),
     }
+}
+
+/// One model row the picker offers, resolved to what it would run.
+struct ModalChoice {
+    agent: AgentKind,
+    claude: Option<ClaudeModel>,
+    /// The pi provider id, model id, and whether the model reasons.
+    pi: Option<(SharedString, SharedString, bool)>,
+    row: ModalModelRow,
 }
 
 /// Indices of a conversation within the workspace.
@@ -438,6 +525,16 @@ pub struct Workspace {
     worktree_count: usize,
     /// pi's model catalog, filled lazily when a conversation picks pi.
     pi_models: PiModelsState,
+    /// Whether the model picker modal is open.
+    modal_open: bool,
+    /// The provider rail the modal shows.
+    modal_rail: usize,
+    /// The keyboard-highlighted row of the modal's model list.
+    modal_highlight: usize,
+    modal_scroll: ScrollHandle,
+    modal_scrollbar: ScrollbarState,
+    /// The modal's search field, shared across conversations.
+    search: Entity<SearchField>,
 }
 
 impl Workspace {
@@ -450,6 +547,12 @@ impl Workspace {
             }),
             worktree_count: 0,
             pi_models: PiModelsState::NotLoaded,
+            modal_open: false,
+            modal_rail: 0,
+            modal_highlight: 0,
+            modal_scroll: ScrollHandle::new(),
+            modal_scrollbar: ScrollbarState::default(),
+            search: cx.new(SearchField::new),
         };
         if let Some(conversation) = workspace.selected_conversation() {
             conversation.scroll_handle.scroll_to_bottom();
@@ -459,11 +562,14 @@ impl Workspace {
                 Self::watch_prompt(&conversation.prompt, window, cx);
             }
         }
+        // Re-render the modal's model list whenever the query changes.
+        cx.observe(&workspace.search.clone(), |_, _, cx| cx.notify()).detach();
         workspace
     }
 
     fn watch_prompt(prompt: &Entity<TextArea>, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(prompt, window, Self::send).detach();
+        cx.subscribe_in(prompt, window, Self::on_selector_toggled).detach();
     }
 
     /// Sends the prompt's text as the next message of its conversation.
@@ -498,9 +604,13 @@ impl Workspace {
         let mut conversation = project.conversations.remove(ix);
         if conversation.messages.is_empty() {
             conversation.title = title_from(text);
+            let (provider, name, thinking) = selector_info(&conversation.model);
             prompt.update(cx, |prompt, cx| {
-                prompt.set_max_height_fraction(PROMPT_MAX_HEIGHT_WITH_CONVERSATION, cx)
+                prompt.set_max_height_fraction(PROMPT_MAX_HEIGHT_WITH_CONVERSATION, cx);
+                // The conversation has started: its model is now fixed.
+                prompt.set_selector_info(provider, name, thinking, false, cx);
             });
+            self.modal_open = false;
         }
         conversation.messages.push(Message {
             role: Role::User,
@@ -517,20 +627,31 @@ impl Workspace {
             let (started, rx) = match conversation.agent_kind {
                 AgentKind::Claude => {
                     let model = match &conversation.model {
-                        AgentModel::Claude(model) => model.clone(),
-                        _ => ClaudeModel::Sonnet,
+                        AgentModel::Claude { model, .. } => model.clone(),
+                        AgentModel::Pi { .. } => ClaudeModel::Sonnet,
                     };
-                    let (session, rx) = ClaudeSession::start(&path, model);
+                    let (session, rx) = ClaudeSession::start(
+                        &path,
+                        model,
+                        claude_effort(conversation.model.thinking()),
+                    );
                     (Backend::Claude(session), AgentStream::Claude(rx))
                 }
                 AgentKind::Pi => {
-                    let (provider, model) = match &conversation.model {
-                        AgentModel::Pi { provider, model } => {
-                            (provider.to_string(), model.to_string())
-                        }
-                        _ => (pi::PI_PROVIDER.to_string(), pi::PI_MODEL.to_string()),
+                    let (provider, model, thinking) = match &conversation.model {
+                        AgentModel::Pi {
+                            provider,
+                            model,
+                            thinking,
+                        } => (provider.to_string(), model.to_string(), *thinking),
+                        AgentModel::Claude { .. } => (
+                            pi::PI_PROVIDER.to_string(),
+                            pi::PI_MODEL.to_string(),
+                            ThinkingEffort::Off,
+                        ),
                     };
-                    let (session, rx) = PiSession::start(&path, &provider, &model);
+                    let (session, rx) =
+                        PiSession::start(&path, &provider, &model, pi_thinking_level(thinking));
                     (Backend::Pi(session), AgentStream::Pi(rx))
                 }
             };
@@ -669,6 +790,8 @@ impl Workspace {
             // Conversations open at their most recent message.
             conversation.scroll_handle.scroll_to_bottom();
             self.selected = Some(selection);
+            // The picker configures one conversation; switching away closes it.
+            self.modal_open = false;
             cx.notify();
         }
         if let Some(focus) = self.prompt_focus_handle(cx) {
@@ -802,55 +925,421 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Lets a conversation that hasn't started choose its coding agent, and
-    /// resets its model to that agent's default.
-    fn set_agent(
+    /// Opens or closes the model picker modal when the prompt's selector
+    /// chip is clicked. Only conversations that have not started expand.
+    fn on_selector_toggled(
         &mut self,
-        selection: Selection,
-        kind: AgentKind,
+        prompt: &Entity<TextArea>,
+        _: &ToggleSelector,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.projects.get(selection.project) else {
+        let Some(conversation) = self
+            .projects
+            .iter()
+            .flat_map(|project| project.conversations.iter())
+            .find(|conversation| &conversation.prompt == prompt)
+        else {
             return;
         };
-        let Some(conversation) = project.conversations.get(selection.conversation) else {
-            return;
-        };
-        if !conversation.messages.is_empty() || kind == conversation.agent_kind {
+        if !conversation.messages.is_empty() {
             return;
         }
-        {
-            let conversation =
-                &mut self.projects[selection.project].conversations[selection.conversation];
-            conversation.agent_kind = kind;
-            conversation.model = AgentModel::default_for(kind);
-        }
-        cx.notify();
-        if kind == AgentKind::Pi {
-            // A previous failed load is worth another try when pi is picked
-            // again.
-            if matches!(self.pi_models, PiModelsState::Failed(_)) {
-                self.pi_models = PiModelsState::NotLoaded;
-            }
-            self.ensure_pi_models_loaded(window, cx);
+        if self.modal_open {
+            self.close_modal(window, cx);
+        } else {
+            self.open_modal(window, cx);
         }
     }
 
-    /// Lets a conversation that hasn't started choose the model its agent
-    /// runs.
-    fn set_model(&mut self, selection: Selection, model: AgentModel, cx: &mut Context<Self>) {
-        let Some(project) = self.projects.get(selection.project) else {
+    /// Opens the model picker for the selected conversation, focusing its
+    /// search field and starting pi's catalog load if it has not run yet.
+    fn open_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conversation) = self.selected_conversation() else {
             return;
         };
-        let Some(conversation) = project.conversations.get(selection.conversation) else {
-            return;
-        };
-        if !conversation.messages.is_empty() || model == conversation.model {
+        if !conversation.messages.is_empty() {
             return;
         }
-        self.projects[selection.project].conversations[selection.conversation].model = model;
+        let rails = self.modal_rails();
+        let rail = self
+            .modal_rail_for(conversation, &rails)
+            .min(rails.len().saturating_sub(1));
+        let highlight = self
+            .modal_choices(conversation, rail, "")
+            .iter()
+            .position(|choice| choice.row.selected)
+            .unwrap_or(0);
+        self.modal_open = true;
+        self.modal_rail = rail;
+        self.modal_highlight = highlight;
+        self.search.update(cx, |search, cx| search.set_value(String::new(), cx));
+        self.modal_scroll.set_offset(point(px(0.), px(0.)));
+        self.ensure_pi_models_loaded(window, cx);
+        let focus = self.search.focus_handle(cx);
+        window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// Closes the model picker and gives typing focus back to the prompt.
+    pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.modal_open {
+            return;
+        }
+        self.modal_open = false;
+        if let Some(focus) = self
+            .selected_conversation()
+            .map(|conversation| conversation.prompt.focus_handle(cx))
+        {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn modal_up(&mut self, cx: &mut Context<Self>) {
+        self.move_highlight(-1, cx);
+    }
+
+    pub(crate) fn modal_down(&mut self, cx: &mut Context<Self>) {
+        self.move_highlight(1, cx);
+    }
+
+    fn move_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(conversation) = self.selected_conversation() else {
+            return;
+        };
+        let query = self.search.read(cx).value().to_string();
+        let len = self.modal_choices(conversation, self.modal_rail, &query).len();
+        if len == 0 {
+            return;
+        }
+        let moved = self.modal_highlight as isize + delta;
+        self.modal_highlight = moved.clamp(0, len as isize - 1) as usize;
+        cx.notify();
+    }
+
+    /// Runs the highlighted model, confirming the picker with enter.
+    pub(crate) fn modal_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conversation) = self.selected_conversation() else {
+            return;
+        };
+        let query = self.search.read(cx).value().to_string();
+        let choices = self.modal_choices(conversation, self.modal_rail, &query);
+        let ix = self.modal_highlight.min(choices.len().saturating_sub(1));
+        let Some(choice) = choices.get(ix) else {
+            return;
+        };
+        self.apply_choice(choice, window, cx);
+    }
+
+    /// Runs the conversation on a picked model and closes the picker.
+    pub(crate) fn pick_model(
+        &mut self,
+        rail_ix: usize,
+        row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self.selected_conversation() else {
+            return;
+        };
+        let query = self.search.read(cx).value().to_string();
+        let choices = self.modal_choices(conversation, rail_ix, &query);
+        let Some(choice) = choices.get(row_ix) else {
+            return;
+        };
+        self.apply_choice(choice, window, cx);
+    }
+
+    /// Runs the conversation on a picked model, closing the picker.
+    fn apply_choice(&mut self, choice: &ModalChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.selected else {
+            return;
+        };
+        let Some(conversation) = self.conversation(selection) else {
+            return;
+        };
+        if !conversation.messages.is_empty() {
+            return;
+        }
+        let thinking = conversation.model.thinking();
+        let model = match (&choice.claude, &choice.pi) {
+            (Some(model), _) => AgentModel::Claude {
+                model: model.clone(),
+                thinking,
+            },
+            (None, Some((provider, model, reasoning))) => AgentModel::Pi {
+                provider: provider.clone(),
+                model: model.clone(),
+                // A model that cannot reason has nothing to think about.
+                thinking: if *reasoning { thinking } else { ThinkingEffort::Off },
+            },
+            (None, None) => return,
+        };
+        let conversation = &mut self.projects[selection.project].conversations[selection.conversation];
+        conversation.agent_kind = choice.agent;
+        conversation.model = model;
+        let (provider, name, thinking) = selector_info(&conversation.model);
+        conversation.prompt.update(cx, |prompt, cx| {
+            prompt.set_selector_info(provider, name, thinking, false, cx)
+        });
+        self.close_modal(window, cx);
+    }
+
+    /// Sets the conversation's thinking effort, keeping the picker open.
+    pub(crate) fn pick_thinking(&mut self, effort: ThinkingEffort, cx: &mut Context<Self>) {
+        let Some(selection) = self.selected else {
+            return;
+        };
+        let Some(conversation) = self.conversation(selection) else {
+            return;
+        };
+        if !conversation.messages.is_empty() || conversation.model.thinking() == effort {
+            return;
+        }
+        let conversation = &mut self.projects[selection.project].conversations[selection.conversation];
+        conversation.model = conversation.model.with_thinking(effort);
+        let (provider, name, thinking) = selector_info(&conversation.model);
+        conversation.prompt.update(cx, |prompt, cx| {
+            prompt.set_selector_info(provider, name, thinking, true, cx)
+        });
+        cx.notify();
+    }
+
+    /// Switches the picker's provider rail, retrying a failed catalog load.
+    pub(crate) fn select_rail(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.modal_rails().get(ix).map(|rail| rail.state) else {
+            return;
+        };
+        match state {
+            RailState::Loading => return,
+            RailState::Failed => {
+                self.pi_models = PiModelsState::NotLoaded;
+                self.ensure_pi_models_loaded(window, cx);
+                return;
+            }
+            RailState::Ready => {}
+        }
+        if ix == self.modal_rail {
+            return;
+        }
+        self.modal_rail = ix;
+        if let Some(conversation) = self.selected_conversation() {
+            let query = self.search.read(cx).value().to_string();
+            self.modal_highlight = self
+                .modal_choices(conversation, ix, &query)
+                .iter()
+                .position(|choice| choice.row.selected)
+                .unwrap_or(0);
+        }
+        cx.notify();
+    }
+
+    /// The picker's provider rail: Claude first, then pi's providers as the
+    /// catalog loads; a placeholder stands in while it is missing.
+    fn modal_rails(&self) -> Vec<ModalRail> {
+        let mut rails = vec![ModalRail {
+            label: "Claude".into(),
+            state: RailState::Ready,
+        }];
+        match &self.pi_models {
+            PiModelsState::Loaded(models) => {
+                rails.extend(self.pi_providers_from(models).into_iter().map(|provider| ModalRail {
+                    label: provider,
+                    state: RailState::Ready,
+                }));
+            }
+            PiModelsState::Failed(_) => rails.push(ModalRail {
+                label: "Pi".into(),
+                state: RailState::Failed,
+            }),
+            _ => rails.push(ModalRail {
+                label: "Pi".into(),
+                state: RailState::Loading,
+            }),
+        }
+        rails
+    }
+
+    fn pi_providers(&self) -> Vec<SharedString> {
+        match &self.pi_models {
+            PiModelsState::Loaded(models) => self.pi_providers_from(models),
+            _ => Vec::new(),
+        }
+    }
+
+    fn pi_providers_from(&self, models: &[PiModel]) -> Vec<SharedString> {
+        let mut providers: Vec<SharedString> = Vec::new();
+        for model in models {
+            let provider = SharedString::from(model.provider.clone());
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
+        }
+        providers
+    }
+
+    /// The rail index the picker opens on: the provider serving the
+    /// conversation's current model.
+    fn modal_rail_for(&self, conversation: &Conversation, rails: &[ModalRail]) -> usize {
+        match &conversation.model {
+            AgentModel::Claude { .. } => 0,
+            AgentModel::Pi { provider, .. } => {
+                let providers = self.pi_providers();
+                providers
+                    .iter()
+                    .position(|known| known == provider)
+                    .map_or(0, |ix| ix + 1)
+            }
+        }
+        .min(rails.len().saturating_sub(1))
+    }
+
+    /// The model rows the picker offers on a rail, filtered by the query.
+    fn modal_choices(&self, conversation: &Conversation, rail_ix: usize, query: &str) -> Vec<ModalChoice> {
+        let rails = self.modal_rails();
+        let Some(rail) = rails.get(rail_ix) else {
+            return Vec::new();
+        };
+        if rail.state != RailState::Ready {
+            return Vec::new();
+        }
+        let query = query.to_lowercase();
+        let mut choices = Vec::new();
+        if rail_ix == 0 {
+            for model in Self::claude_model_choices() {
+                let selected = match &conversation.model {
+                    AgentModel::Claude { model: current, .. } => *current == model,
+                    AgentModel::Pi { .. } => false,
+                };
+                if !selected
+                    && !query.is_empty()
+                    && !model.display_name().to_lowercase().contains(&query)
+                    && !model.cli_arg().to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                choices.push(ModalChoice {
+                    agent: AgentKind::Claude,
+                    claude: Some(model.clone()),
+                    pi: None,
+                    row: ModalModelRow {
+                        name: model.display_name().into(),
+                        detail: None,
+                        selected,
+                    },
+                });
+            }
+        } else {
+            let providers = self.pi_providers();
+            let Some(provider) = providers.get(rail_ix - 1) else {
+                return Vec::new();
+            };
+            if let PiModelsState::Loaded(models) = &self.pi_models {
+                for model in models
+                    .iter()
+                    .filter(|model| model.provider.as_str() == provider.as_str())
+                {
+                    let selected = match &conversation.model {
+                        AgentModel::Pi { provider: p, model: m, .. } => {
+                            p.as_str() == model.provider.as_str() && m.as_str() == model.id.as_str()
+                        }
+                        AgentModel::Claude { .. } => false,
+                    };
+                    if !selected
+                        && !query.is_empty()
+                        && !model.name.to_lowercase().contains(&query)
+                        && !model.id.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let name = if model.name.trim().is_empty() {
+                        SharedString::from(model.id.clone())
+                    } else {
+                        model.name.clone().into()
+                    };
+                    let detail = (model.name.trim() != model.id.as_str())
+                        .then(|| SharedString::from(model.id.clone()));
+                    choices.push(ModalChoice {
+                        agent: AgentKind::Pi,
+                        claude: None,
+                        pi: Some((
+                            provider.clone(),
+                            SharedString::from(model.id.clone()),
+                            model.reasoning,
+                        )),
+                        row: ModalModelRow {
+                            name,
+                            detail,
+                            selected,
+                        },
+                    });
+                }
+            }
+        }
+        choices
+    }
+
+    /// The thinking levels offered, with the level in use marked. A model
+    /// that cannot reason offers only `Off`.
+    fn thinking_choices(&self, conversation: &Conversation) -> Vec<(ThinkingEffort, bool)> {
+        let current = conversation.model.thinking();
+        let reasoning = match &conversation.model {
+            AgentModel::Claude { .. } => true,
+            AgentModel::Pi { provider, model, .. } => self.pi_reasoning(provider, model),
+        };
+        if !reasoning {
+            return vec![(ThinkingEffort::Off, true)];
+        }
+        ThinkingEffort::ALL
+            .into_iter()
+            .map(|effort| (effort, effort == current))
+            .collect()
+    }
+
+    /// Whether a pi model reasons, according to the loaded catalog.
+    fn pi_reasoning(&self, provider: &SharedString, model: &SharedString) -> bool {
+        match &self.pi_models {
+            PiModelsState::Loaded(models) => models
+                .iter()
+                .find(|candidate| {
+                    candidate.provider.as_str() == provider.as_str()
+                        && candidate.id.as_str() == model.as_str()
+                })
+                .is_none_or(|candidate| candidate.reasoning),
+            _ => true,
+        }
+    }
+
+    /// Everything the picker modal renders, prepared from the workspace's
+    /// current state.
+    fn modal_data(&self, conversation: &Conversation, cx: &App) -> ModelModalData {
+        let rails = self.modal_rails();
+        let active_rail = self.modal_rail.min(rails.len().saturating_sub(1));
+        let query = self.search.read(cx).value().to_string();
+        let choices = self.modal_choices(conversation, active_rail, &query);
+        let highlight = self.modal_highlight.min(choices.len().saturating_sub(1));
+        let notice = match rails.get(active_rail).map(|rail| rail.state) {
+            Some(RailState::Loading) => Some(SharedString::from("Loading models…")),
+            Some(RailState::Failed) => match &self.pi_models {
+                PiModelsState::Failed(err) => {
+                    Some(SharedString::from(format!("Couldn't load pi's models: {err}")))
+                }
+                _ => Some(SharedString::from("Couldn't load pi's models.")),
+            },
+            _ => None,
+        };
+        ModelModalData {
+            rails,
+            active_rail,
+            rows: choices.into_iter().map(|choice| choice.row).collect(),
+            highlight,
+            thinking: self.thinking_choices(conversation),
+            badge: conversation.model.label(),
+            notice,
+            scroll: self.modal_scroll.clone(),
+            scrollbar: self.modal_scrollbar.clone(),
+        }
     }
 
     /// Fills pi's model catalog once, on a background task, the first time
@@ -869,6 +1358,19 @@ impl Workspace {
             };
             this.update(cx, |this, cx| {
                 this.pi_models = state;
+                // A pi conversation that opened while the catalog was still
+                // loading lands on its provider's rail once it arrives.
+                if this.modal_open && this.modal_rail == 0 {
+                    let rail = this
+                        .selected_conversation()
+                        .map(|conversation| {
+                            this.modal_rail_for(conversation, &this.modal_rails())
+                        })
+                        .unwrap_or(0);
+                    if rail != 0 {
+                        this.modal_rail = rail;
+                    }
+                }
                 cx.notify();
             })
             .ok();
@@ -1258,85 +1760,6 @@ impl Workspace {
             )
     }
 
-    /// Lets a conversation that hasn't started choose between the coding
-    /// agents that can drive it.
-    fn render_agent_picker(
-        &self,
-        selection: Selection,
-        conversation: &Conversation,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let option = |id: &'static str, label: &'static str, active: bool, kind: AgentKind| {
-            div()
-                .id(id)
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .when(active, |this| {
-                    this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
-                })
-                .when(!active, |this| {
-                    this.text_color(rgb(0x9399b2))
-                        .hover(|style| style.text_color(rgb(0xcdd6f4)))
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_agent(selection, kind, window, cx)
-                }))
-        };
-
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .child(div().text_color(rgb(0x6c7086)).child("Agent"))
-            .child(
-                div()
-                    .flex()
-                    .p_0p5()
-                    .rounded_lg()
-                    .bg(rgb(0x181825))
-                    .border_1()
-                    .border_color(rgb(0x313244))
-                    .child(option(
-                        "agent-claude",
-                        "Claude",
-                        conversation.agent_kind == AgentKind::Claude,
-                        AgentKind::Claude,
-                    ))
-                    .child(option(
-                        "agent-pi",
-                        "Pi",
-                        conversation.agent_kind == AgentKind::Pi,
-                        AgentKind::Pi,
-                    )),
-            )
-    }
-
-    /// Lets a conversation that hasn't started choose the model its agent
-    /// runs. The choices follow the selected agent.
-    fn render_model_picker(
-        &self,
-        selection: Selection,
-        conversation: &Conversation,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let options = match conversation.agent_kind {
-            AgentKind::Claude => self.render_claude_model_options(selection, conversation, cx),
-            AgentKind::Pi => self.render_pi_model_options(selection, conversation, cx),
-        };
-        div()
-            .flex()
-            .items_start()
-            .gap_2()
-            .text_xs()
-            .child(div().flex_none().pt_1().text_color(rgb(0x6c7086)).child("Model"))
-            .child(div().flex_1().min_w_0().child(options))
-            .into_any_element()
-    }
-
     /// The Claude models offered in the picker, floating aliases first.
     fn claude_model_choices() -> [ClaudeModel; 8] {
         [
@@ -1349,114 +1772,6 @@ impl Workspace {
             ClaudeModel::Sonnet1m,
             ClaudeModel::Opus1m,
         ]
-    }
-
-    fn render_claude_model_options(
-        &self,
-        selection: Selection,
-        conversation: &Conversation,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let current = match &conversation.model {
-            AgentModel::Claude(model) => Some(model.clone()),
-            _ => None,
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(
-                Self::claude_model_choices()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, model)| {
-                        let active = current.as_ref() == Some(&model);
-                        let choice = AgentModel::Claude(model.clone());
-                        div()
-                            .id(("claude-model", ix))
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(active, |this| this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)))
-                            .when(!active, |this| {
-                                this.text_color(rgb(0x9399b2))
-                                    .hover(|style| style.text_color(rgb(0xcdd6f4)))
-                            })
-                            .child(SharedString::from(model.display_name()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_model(selection, choice.clone(), cx)
-                            }))
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_pi_model_options(
-        &self,
-        selection: Selection,
-        conversation: &Conversation,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match &self.pi_models {
-            PiModelsState::NotLoaded | PiModelsState::Loading => div()
-                .text_sm()
-                .text_color(rgb(0x6c7086))
-                .child("Loading models…")
-                .into_any_element(),
-            PiModelsState::Failed(err) => div()
-                .text_sm()
-                .text_color(rgb(0xf38ba8))
-                .child(format!("Couldn't load pi's models: {err}"))
-                .into_any_element(),
-            PiModelsState::Loaded(models) => {
-                let current = match &conversation.model {
-                    AgentModel::Pi { provider, model } => Some((provider.clone(), model.clone())),
-                    _ => None,
-                };
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(
-                        models.iter().enumerate().map(|(ix, model)| {
-                            let active = current.as_ref().is_some_and(|(sel_provider, sel_model)| {
-                                let sel_provider: &str = sel_provider;
-                                let sel_model: &str = sel_model;
-                                sel_provider == model.provider.as_str()
-                                    && sel_model == model.id.as_str()
-                            });
-                            let choice = AgentModel::Pi {
-                                provider: model.provider.clone().into(),
-                                model: model.id.clone().into(),
-                            };
-                            let label = if model.name.trim().is_empty() {
-                                model.id.clone()
-                            } else {
-                                model.name.clone()
-                            };
-                            div()
-                                .id(("pi-model", ix))
-                                .px_2p5()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .when(active, |this| {
-                                    this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
-                                })
-                                .when(!active, |this| {
-                                    this.text_color(rgb(0x9399b2))
-                                        .hover(|style| style.text_color(rgb(0xcdd6f4)))
-                                })
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_model(selection, choice.clone(), cx)
-                                }))
-                        }),
-                    )
-                    .into_any_element()
-            }
-        }
     }
 
     fn render_conversation(conversation: &Conversation) -> impl IntoElement {
@@ -1523,8 +1838,9 @@ impl Render for Workspace {
                 let main = main.child(Self::render_header(project, conversation));
                 let prompt = conversation.prompt.clone();
                 if conversation.messages.is_empty() {
-                    // New conversation: the prompt is centered, with choices of
-                    // agent and workdir until the conversation starts.
+                    // New conversation: the prompt is centered, with the
+                    // workdir choice below it; the model picker opens from
+                    // the prompt's selector chip.
                     main.child(
                         div()
                             .flex()
@@ -1541,8 +1857,6 @@ impl Render for Workspace {
                                     .w_full()
                                     .max_w(px(CONTENT_MAX_WIDTH))
                                     .child(prompt)
-                                    .child(self.render_agent_picker(selection, conversation, cx))
-                                    .child(self.render_model_picker(selection, conversation, cx))
                                     .child(self.render_workdir_picker(selection, conversation, cx)),
                             ),
                     )
@@ -1561,12 +1875,22 @@ impl Render for Workspace {
             }
         };
 
-        div()
+        let mut root = div()
             .flex()
             .size_full()
             .bg(rgb(0x1e1e2e))
             .text_color(rgb(0xcdd6f4))
             .child(self.render_sidebar(cx))
-            .child(main)
+            .child(main);
+        // The picker modal overlays the whole window, above everything.
+        if self.modal_open
+            && self
+                .selected_conversation()
+                .is_some_and(|conversation| conversation.messages.is_empty())
+        {
+            let data = self.modal_data(self.selected_conversation().unwrap(), cx);
+            root = root.child(model_modal(&self.search, &data, cx));
+        }
+        root
     }
 }

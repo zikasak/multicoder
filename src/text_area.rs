@@ -3,6 +3,11 @@
 //! Supports typing (incl. IME composition), newlines, soft wrapping, vertical
 //! scrolling that follows the cursor, cursor movement in all four directions,
 //! shift-selection, mouse selection, and clipboard actions.
+//!
+//! Also hosts the conversation's model selector: a chip in the prompt's
+//! footer showing the provider, model and thinking effort, which expands
+//! into a modal picker (search, provider rail, model list, thinking levels)
+//! while the conversation has not started yet.
 
 use std::ops::Range;
 
@@ -17,8 +22,13 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::scrollbar::{Scrollbar, ScrollbarState};
+use crate::workspace::Workspace;
 
 const KEY_CONTEXT: &str = "TextArea";
+/// Key context of the model picker modal; its actions navigate and confirm.
+const MODEL_MODAL_KEY_CONTEXT: &str = "ModelModal";
+/// Placeholder of the modal's search field.
+const SEARCH_PLACEHOLDER: &str = "Search models…";
 /// Inner padding of the text area; also the margin kept around the cursor
 /// when scrolling it into view.
 const PADDING: Pixels = px(16.);
@@ -48,13 +58,54 @@ actions!(
         Cut,
         Copy,
         Submit,
+        ModalClose,
+        ModalSelect,
+        ModalUp,
+        ModalDown,
     ]
 );
 
 /// Emitted when the user sends the text with the send button or cmd-enter.
 pub struct Submitted;
 
+/// Emitted when the user clicks the model selector chip.
+pub struct ToggleSelector;
+
 impl EventEmitter<Submitted> for TextArea {}
+
+impl EventEmitter<ToggleSelector> for TextArea {}
+
+/// How much thinking a model spends on a turn, as offered in the picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkingEffort {
+    Off,
+    Low,
+    Medium,
+    High,
+    ExtraHigh,
+}
+
+impl ThinkingEffort {
+    /// Every level, lowest first.
+    pub const ALL: [ThinkingEffort; 5] = [
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::ExtraHigh,
+    ];
+
+    /// The label the picker shows for this level.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::ExtraHigh => "Extra High",
+        }
+    }
+}
 
 /// Registers the key bindings used by [`TextArea`]. Call once at startup.
 pub fn bind_keys(cx: &mut App) {
@@ -84,6 +135,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("cmd-enter", Submit, ctx),
     ]);
+    let modal = Some(MODEL_MODAL_KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("escape", ModalClose, modal),
+        KeyBinding::new("enter", ModalSelect, modal),
+        KeyBinding::new("up", ModalUp, modal),
+        KeyBinding::new("down", ModalDown, modal),
+    ])
 }
 
 pub struct TextArea {
@@ -111,6 +169,15 @@ pub struct TextArea {
     max_height_fraction: f32,
     /// Shows a send button and enables cmd-enter to emit [`Submitted`].
     submittable: bool,
+    /// What the model selector chip shows: the provider serving the model.
+    selector_provider: SharedString,
+    /// What the model selector chip shows: the model's name.
+    selector_model: SharedString,
+    /// What the model selector chip shows: the thinking effort in use.
+    selector_thinking: ThinkingEffort,
+    /// Whether clicking the chip opens the model picker. False once the
+    /// conversation has started; the model is then fixed.
+    selector_expandable: bool,
 }
 
 /// One painted row of text. A logical line becomes several rows when wrapped.
@@ -250,6 +317,10 @@ impl TextArea {
             last_layout: None,
             max_height_fraction: 0.7,
             submittable: false,
+            selector_provider: "".into(),
+            selector_model: "".into(),
+            selector_thinking: ThinkingEffort::Off,
+            selector_expandable: true,
         }
     }
 
@@ -751,6 +822,22 @@ impl TextArea {
         }
     }
 
+    /// Sets what the model selector chip shows and whether it expands.
+    pub fn set_selector_info(
+        &mut self,
+        provider: SharedString,
+        model: SharedString,
+        thinking: ThinkingEffort,
+        expandable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.selector_provider = provider;
+        self.selector_model = model;
+        self.selector_thinking = thinking;
+        self.selector_expandable = expandable;
+        cx.notify();
+    }
+
     fn can_submit(&self) -> bool {
         !self.content.trim().is_empty()
     }
@@ -765,12 +852,40 @@ impl TextArea {
         text
     }
 
+    /// The chip naming the conversation's provider, model and thinking
+    /// effort. Clicking it emits [`ToggleSelector`] while the conversation
+    /// has not started.
+    fn render_selector_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("model-selector")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .max_w(px(380.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x313244))
+            .text_xs()
+            .text_color(rgb(0xa6adc8))
+            .child(div().truncate().child(format!(
+                "{} · {} · {}",
+                self.selector_provider, self.selector_model, self.selector_thinking.label()
+            )))
+            .when(self.selector_expandable, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x45475a)).text_color(rgb(0xcdd6f4)))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleSelector)))
+                    .child(div().flex_none().text_color(rgb(0x6c7086)).child("▾"))
+            })
+    }
+
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.can_submit();
         div()
             .flex()
             .items_center()
-            .justify_end()
+            .justify_between()
             .gap_3()
             .px_3()
             .pb_3()
@@ -779,33 +894,42 @@ impl TextArea {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
             )
+            .child(self.render_selector_chip(cx))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(0x6c7086))
-                    .child("⌘↵ to send"),
-            )
-            .child(
-                div()
-                    .id("send")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .when(enabled, |this| {
-                        this.bg(rgb(0x89b4fa))
-                            .text_color(rgb(0x1e1e2e))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0xb4befe)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.submit(&Submit, window, cx)),
-                            )
-                    })
-                    .when(!enabled, |this| {
-                        this.bg(rgb(0x313244)).text_color(rgb(0x6c7086))
-                    })
-                    .child("Send"),
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x6c7086))
+                            .child("⌘↵ to send"),
+                    )
+                    .child(
+                        div()
+                            .id("send")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(enabled, |this| {
+                                this.bg(rgb(0x89b4fa))
+                                    .text_color(rgb(0x1e1e2e))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0xb4befe)))
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.submit(&Submit, window, cx)
+                                        }),
+                                    )
+                            })
+                            .when(!enabled, |this| {
+                                this.bg(rgb(0x313244)).text_color(rgb(0x6c7086))
+                            })
+                            .child("Send"),
+                    )
             )
     }
 }
@@ -1205,4 +1329,707 @@ fn runs_for_line(
     .into_iter()
     .filter(|run| run.len > 0)
     .collect()
+}
+
+// --- Model picker ---------------------------------------------------------
+
+/// The state of a provider entry in the picker's rail.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RailState {
+    /// The provider's models are listed and selectable.
+    Ready,
+    /// The catalog is still being fetched.
+    Loading,
+    /// The catalog fetch failed; clicking the entry retries it.
+    Failed,
+}
+
+/// One provider entry in the picker's rail.
+#[derive(Clone)]
+pub struct ModalRail {
+    pub label: SharedString,
+    pub state: RailState,
+}
+
+/// One model row in the picker's list.
+#[derive(Clone)]
+pub struct ModalModelRow {
+    pub name: SharedString,
+    /// A secondary line, e.g. the model id when the name differs from it.
+    pub detail: Option<SharedString>,
+    pub selected: bool,
+}
+
+/// Everything the model picker modal renders, prepared by its owner.
+pub struct ModelModalData {
+    pub rails: Vec<ModalRail>,
+    pub active_rail: usize,
+    pub rows: Vec<ModalModelRow>,
+    pub highlight: usize,
+    /// Thinking levels offered, with the level in use marked.
+    pub thinking: Vec<(ThinkingEffort, bool)>,
+    /// The model named in the modal's header badge.
+    pub badge: SharedString,
+    /// A notice shown in place of the model list (loading or failed).
+    pub notice: Option<SharedString>,
+    pub scroll: ScrollHandle,
+    pub scrollbar: ScrollbarState,
+}
+
+/// The model picker modal: a backdrop with a centered card holding the
+/// provider rail, the search field and model list, and the thinking levels.
+///
+/// Clicks and keys are handled by the [`Workspace`], which owns the
+/// conversation the picker configures. The modal only opens while the
+/// conversation has not started.
+pub fn model_modal(
+    search: &Entity<SearchField>,
+    data: &ModelModalData,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .left_0()
+        .bg(rgba(0x11111bb3))
+        .key_context(MODEL_MODAL_KEY_CONTEXT)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_modal(window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &ModalClose, window, cx| {
+            this.close_modal(window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ModalSelect, window, cx| {
+            this.modal_select(window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &ModalUp, _, cx| this.modal_up(cx)))
+        .on_action(cx.listener(|this, _: &ModalDown, _, cx| this.modal_down(cx)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                // Keep clicks inside the card from reaching the backdrop.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    |_: &MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation(),
+                )
+                .flex()
+                .flex_row()
+                .w(px(780.))
+                .h(px(500.))
+                .rounded_lg()
+                .shadow_lg()
+                .bg(rgb(0x181825))
+                .border_1()
+                .border_color(rgb(0x313244))
+                .overflow_hidden()
+                .child(rail_column(data, cx))
+                .child(model_column(search, data, cx))
+                .child(thinking_column(data, cx)),
+        )
+}
+
+fn rail_column(data: &ModelModalData, cx: &mut Context<Workspace>) -> impl IntoElement {
+    div()
+        .flex_none()
+        .w(px(150.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .border_r_1()
+        .border_color(rgb(0x313244))
+        .children(
+            data.rails.iter().enumerate().map(|(ix, rail)| {
+                let active = ix == data.active_rail;
+                let interactive = rail.state != RailState::Loading;
+                div()
+                    .id(("modal-rail", ix))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .when(active, |this| this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)))
+                    .when(!active, |this| {
+                        this.text_color(rgb(0x9399b2))
+                            .hover(|style| style.bg(rgb(0x1e1e2e)).text_color(rgb(0xcdd6f4)))
+                    })
+                    .when(interactive, |this| {
+                        this.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_rail(ix, window, cx)
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(22.))
+                            .rounded_sm()
+                            .bg(rgb(0x313244))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(0xa6adc8))
+                            .child(
+                                rail.label
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('?')
+                                    .to_ascii_uppercase()
+                                    .to_string(),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(rail.label.clone()))
+            }),
+        )
+}
+
+fn model_column(
+    search: &Entity<SearchField>,
+    data: &ModelModalData,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let active_rail = data.active_rail;
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(search.clone())
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("modal-models")
+                        .track_scroll(&data.scroll)
+                        .overflow_y_scroll()
+                        .h_full()
+                        .p_2()
+                        .children(data.notice.iter().map(|notice| {
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .text_color(rgb(0x6c7086))
+                                .child(notice.clone())
+                        }))
+                        .children(
+                            data.rows.iter().enumerate().map(|(ix, row)| {
+                                let highlighted = ix == data.highlight;
+                                div()
+                                    .id(("modal-model", ix))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .when(highlighted || row.selected, |this| {
+                                        this.bg(rgb(0x313244))
+                                    })
+                                    .text_color(if highlighted || row.selected {
+                                        rgb(0xcdd6f4)
+                                    } else {
+                                        rgb(0x9399b2)
+                                    })
+                                    .hover(|style| style.text_color(rgb(0xcdd6f4)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().truncate().text_sm().child(row.name.clone()))
+                                            .when(row.detail.is_some(), |this| {
+                                                this.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x6c7086))
+                                                        .child(row.detail.clone().unwrap_or_default()),
+                                                )
+                                            }),
+                                    )
+                                    .when(row.selected, |this| {
+                                        this.child(div().flex_none().text_color(rgb(0xa6e3a1)).child("✓"))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick_model(active_rail, ix, window, cx)
+                                    }))
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h_full()
+                        .w(SCROLLBAR_WIDTH)
+                        .child(Scrollbar::vertical(&data.scroll, &data.scrollbar)),
+                ),
+        )
+}
+
+fn thinking_column(data: &ModelModalData, cx: &mut Context<Workspace>) -> impl IntoElement {
+    div()
+        .flex_none()
+        .w(px(190.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .border_l_1()
+        .border_color(rgb(0x313244))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(div().flex_none().text_xs().text_color(rgb(0x6c7086)).child("Thinking"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0xa6adc8))
+                        .child(data.badge.clone()),
+                ),
+        )
+        .child(div().h(px(1.)).bg(rgb(0x313244)))
+        .children(
+            data.thinking.iter().enumerate().map(|(ix, (effort, selected))| {
+                let effort = *effort;
+                let selected = *selected;
+                div()
+                    .id(("modal-thinking", ix))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(if selected { rgb(0xcdd6f4) } else { rgb(0x9399b2) })
+                    .hover(|style| style.bg(rgb(0x1e1e2e)))
+                    .child(div().text_sm().child(effort.label()))
+                    .when(selected, |this| {
+                        this.child(div().text_color(rgb(0xa6e3a1)).child("✓"))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_thinking(effort, cx)
+                    }))
+            }),
+        )
+}
+
+// --- Search field ---------------------------------------------------------
+
+/// The modal's one-line search input: the query filtering the model list.
+pub struct SearchField {
+    focus_handle: FocusHandle,
+    value: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    /// The last painted line and its bounds, for hit-testing.
+    last_line: Option<WrappedLine>,
+    last_bounds: Bounds<Pixels>,
+}
+
+impl SearchField {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            value: String::new(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            last_line: None,
+            last_bounds: Bounds::default(),
+        }
+    }
+
+    /// The current query.
+    pub fn value(&self) -> SharedString {
+        self.value.as_str().into()
+    }
+
+    /// Replaces the query and clears the selection.
+    pub fn set_value(&mut self, value: String, cx: &mut Context<Self>) {
+        self.value = value;
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
+    fn cursor_offset(&self) -> usize {
+        if self.selection_reversed {
+            self.selected_range.start
+        } else {
+            self.selected_range.end
+        }
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        utf16_offset_for_utf8(&self.value, range.start)..utf16_offset_for_utf8(&self.value, range.end)
+    }
+
+    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
+        utf8_offset_for_utf16(&self.value, range_utf16.start)
+            ..utf8_offset_for_utf16(&self.value, range_utf16.end)
+    }
+}
+
+impl Focusable for SearchField {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SearchField {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle.is_focused(window);
+        div()
+            .id("search-field")
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
+            )
+            .flex()
+            .items_center()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(if focused { rgb(0x89b4fa) } else { rgb(0x313244) })
+            .text_sm()
+            .child(SearchInputElement { field: cx.entity() })
+    }
+}
+
+impl EntityInputHandler for SearchField {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        actual_range.replace(self.range_to_utf16(&range));
+        Some(self.value[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&self.selected_range),
+            reversed: self.selection_reversed,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_range = self.range_from_utf16(&range_utf16);
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.value.encode_utf16().count())
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.range_from_utf16(&range_utf16.unwrap_or_else(|| self.selected_range.clone()));
+        self.value.replace_range(range.clone(), new_text);
+        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        self.selection_reversed = false;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.range_from_utf16(&range_utf16.unwrap_or_else(|| self.selected_range.clone()));
+        self.value.replace_range(range.clone(), new_text);
+        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        self.selection_reversed = false;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let line = self.last_line.as_ref()?;
+        let range = self.range_from_utf16(&range_utf16);
+        let height = self.last_bounds.size.height;
+        Some(Bounds::from_corners(
+            point(
+                self.last_bounds.left() + line.unwrapped_layout.x_for_index(range.start),
+                self.last_bounds.top(),
+            ),
+            point(
+                self.last_bounds.left() + line.unwrapped_layout.x_for_index(range.end),
+                self.last_bounds.top() + height,
+            ),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let line = self.last_line.as_ref()?;
+        let local = line.unwrapped_layout.closest_index_for_x(point.x - self.last_bounds.left());
+        Some(utf16_offset_for_utf8(&self.value, local.clamp(0, self.value.len())))
+    }
+}
+
+/// Lays out and paints the search field's single line of text.
+struct SearchInputElement {
+    field: Entity<SearchField>,
+}
+
+struct SearchPrepaint {
+    line: Option<WrappedLine>,
+    cursor: Option<PaintQuad>,
+    selection: Option<PaintQuad>,
+}
+
+impl Element for SearchInputElement {
+    type RequestLayoutState = ();
+    type PrepaintState = SearchPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let field = self.field.read(cx);
+        let text = if field.value.is_empty() {
+            SharedString::from(SEARCH_PLACEHOLDER)
+        } else {
+            field.value.clone().into()
+        };
+        let is_placeholder = field.value.is_empty();
+
+        let mut layout_style = Style::default();
+        layout_style.size.width = relative(1.).into();
+        let layout_id = window.request_measured_layout(layout_style, move |known, available, window, _cx| {
+            let width = known.width.or(match available.width {
+                AvailableSpace::Definite(width) => Some(width),
+                _ => None,
+            });
+            let run = TextRun {
+                len: text.len(),
+                color: Hsla::from(rgb(if is_placeholder { 0x6c7086 } else { 0xcdd6f4 })),
+                font: style.font(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = shape_lines(&[(text.clone(), vec![run])], font_size, None, window);
+            let width = width.unwrap_or_else(|| {
+                shaped.iter().map(|line| line.width()).fold(px(0.), Pixels::max)
+            });
+            size(width, window.line_height())
+        });
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let field = self.field.read(cx);
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let is_placeholder = field.value.is_empty();
+        let text = if is_placeholder {
+            SharedString::from(SEARCH_PLACEHOLDER)
+        } else {
+            field.value.clone().into()
+        };
+        let run = TextRun {
+            len: text.len(),
+            color: Hsla::from(rgb(if is_placeholder { 0x6c7086 } else { 0xcdd6f4 })),
+            font: style.font(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = shape_lines(&[(text, vec![run])], font_size, None, window);
+        let line = shaped.into_iter().next().unwrap_or_default();
+        let line_height = window.line_height();
+
+        let cursor = if is_placeholder {
+            None
+        } else {
+            Some(fill(
+                Bounds::new(
+                    point(
+                        bounds.left() + line.unwrapped_layout.x_for_index(field.cursor_offset()),
+                        bounds.top(),
+                    ),
+                    size(px(2.), line_height),
+                ),
+                rgb(0x89b4fa),
+            ))
+        };
+        let selection = if is_placeholder || field.selected_range.is_empty() {
+            None
+        } else {
+            Some(fill(
+                Bounds::from_corners(
+                    point(
+                        bounds.left() + line.unwrapped_layout.x_for_index(field.selected_range.start),
+                        bounds.top(),
+                    ),
+                    point(
+                        bounds.left() + line.unwrapped_layout.x_for_index(field.selected_range.end),
+                        bounds.top() + line_height,
+                    ),
+                ),
+                rgba(0x89b4fa40),
+            ))
+        };
+        SearchPrepaint {
+            line: Some(line),
+            cursor,
+            selection,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.field.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.field.clone()),
+            cx,
+        );
+
+        if let Some(selection) = prepaint.selection.take() {
+            window.paint_quad(selection);
+        }
+        if let Some(line) = prepaint.line.take() {
+            line.paint(
+                point(bounds.left(), bounds.top()),
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
+            self.field.update(cx, |field, _| {
+                field.last_line = Some(line);
+                field.last_bounds = bounds;
+            });
+        }
+        if focus_handle.is_focused(window) && let Some(cursor) = prepaint.cursor.take() {
+            window.paint_quad(cursor);
+        }
+    }
+}
+
+/// The byte offset of the character at UTF-16 position `utf16_offset`.
+fn utf8_offset_for_utf16(value: &str, utf16_offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in value.chars() {
+        if utf16_count >= utf16_offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+/// The UTF-16 position of the character at byte offset `utf8_offset`.
+fn utf16_offset_for_utf8(value: &str, utf8_offset: usize) -> usize {
+    let mut utf16_count = 0;
+    let mut utf8_count = 0;
+    for ch in value.chars() {
+        if utf8_count >= utf8_offset {
+            break;
+        }
+        utf8_count += ch.len_utf8();
+        utf16_count += ch.len_utf16();
+    }
+    utf16_count
 }
