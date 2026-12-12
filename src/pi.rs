@@ -16,14 +16,82 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_codes::PiEvent as PiFrame;
 use pi_codes::{InputDisposition, PiCliBuilder, PiMessage, PiRpcClient, RpcCommand};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
-/// The provider and model pi sessions run on. Pinned explicitly because
+/// The provider and model a pi conversation runs on unless the user picks
+/// another in the model picker. The default is pinned explicitly because
 /// pi's RPC-mode default resolution lands on the anthropic account, whose
 /// rate limit these turns routinely exceed; omlx is the local server that
 /// answers them.
-const PI_PROVIDER: &str = "omlx";
-const PI_MODEL: &str = "Qwen4-35B-A3B-oQ3e-mtp-coherent";
+pub const PI_PROVIDER: &str = "omlx";
+pub const PI_MODEL: &str = "Qwen4-35B-A3B-oQ3e-mtp-coherent";
+
+/// A model pi can run, as listed by the CLI's catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiModel {
+    /// The provider serving the model, e.g. `omlx` or `anthropic`.
+    pub provider: String,
+    /// The model's id, passed to `pi --model`.
+    pub id: String,
+    /// The model's display name.
+    pub name: String,
+}
+
+/// Lists the models pi can run across its configured providers. Spawns a
+/// transient `pi --mode rpc` session just to ask, then shuts it down; the
+/// conversation sessions never see it. The probe runs on the session runtime
+/// — spawning the CLI needs a tokio reactor — so this returns a receiver the
+/// UI awaits rather than running the work inline.
+pub fn list_models() -> mpsc::UnboundedReceiver<Result<Vec<PiModel>, String>> {
+    let (results_tx, results_rx) = mpsc::unbounded_channel();
+    runtime().spawn(async move {
+        let _ = results_tx.send(fetch_models().await);
+    });
+    results_rx
+}
+
+/// Asks the pi CLI for its model catalog on a transient RPC session.
+async fn fetch_models() -> Result<Vec<PiModel>, String> {
+    let workdir = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let builder = PiCliBuilder::new()
+        .no_session(true)
+        .working_directory(workdir.as_path());
+    let mut client = PiRpcClient::spawn(builder)
+        .await
+        .map_err(|err| format!("pi couldn't list models: {err}"))?;
+    let resp = client
+        .request(RpcCommand::GetAvailableModels { id: None })
+        .await
+        .map_err(|err| format!("pi couldn't list models: {err}"))?;
+    if !resp.success {
+        let _ = client.shutdown().await;
+        return Err(format!(
+            "pi couldn't list models: {}",
+            resp.error.unwrap_or_else(|| resp.command.clone())
+        ));
+    }
+    let models = resp
+        .data
+        .as_ref()
+        .and_then(|data| data.get("models"))
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    Some(PiModel {
+                        provider: model.get("provider")?.as_str()?.to_string(),
+                        id: model.get("id")?.as_str()?.to_string(),
+                        name: model.get("name")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = client.shutdown().await;
+    Ok(models)
+}
 
 /// What a conversation's pi session streams back to the UI.
 #[derive(Debug)]
@@ -49,16 +117,23 @@ pub struct PiSession {
 }
 
 impl PiSession {
-    /// Starts a session whose agent works in `workdir`. The CLI process
-    /// spawns lazily, on the first prompt. Returns the handle plus the event
-    /// stream for the UI to listen on.
-    pub fn start(workdir: &Path) -> (Self, mpsc::UnboundedReceiver<PiEvent>) {
+    /// Starts a session whose agent works in `workdir` on the given
+    /// provider and model. The CLI process spawns lazily, on the first
+    /// prompt. Returns the handle plus the event stream for the UI to listen
+    /// on.
+    pub fn start(
+        workdir: &Path,
+        provider: &str,
+        model: &str,
+    ) -> (Self, mpsc::UnboundedReceiver<PiEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let workdir = workdir.to_path_buf();
-        runtime().spawn(run_session(workdir, prompts_rx, events_tx));
+        let provider = provider.to_string();
+        let model = model.to_string();
+        runtime().spawn(run_session(workdir, provider, model, prompts_rx, events_tx));
         (
             Self {
                 id,
@@ -108,6 +183,8 @@ enum Turn {
 /// closing the prompt channel.
 async fn run_session(
     workdir: PathBuf,
+    provider: String,
+    model: String,
     mut prompts: mpsc::UnboundedReceiver<String>,
     events: mpsc::UnboundedSender<PiEvent>,
 ) {
@@ -117,7 +194,7 @@ async fn run_session(
     // broke.
     let mut client: Option<PiRpcClient> = None;
     while let Some(prompt) = prompts.recv().await {
-        answer_prompt(&mut client, &workdir, &prompt, &events).await;
+        answer_prompt(&mut client, &workdir, &provider, &model, &prompt, &events).await;
     }
     if let Some(client) = client {
         let _ = client.shutdown().await;
@@ -133,13 +210,15 @@ async fn run_session(
 async fn answer_prompt(
     client: &mut Option<PiRpcClient>,
     workdir: &Path,
+    provider: &str,
+    model: &str,
     prompt: &str,
     events: &mpsc::UnboundedSender<PiEvent>,
 ) {
     for attempt in 0..=1 {
         let mut turn_client = match client.take() {
             Some(client) => client,
-            None => match start_client(workdir).await {
+            None => match start_client(workdir, provider, model).await {
                 Ok(client) => client,
                 Err(err) => {
                     let _ = events.send(PiEvent::Failed(err));
@@ -171,11 +250,11 @@ async fn answer_prompt(
     }
 }
 
-/// Spawns `pi --mode rpc` for the conversation, working in `workdir`, on
-/// the pinned [`PI_PROVIDER`]/[`PI_MODEL`]. The session stays in memory
-/// (`--no-session`): the history lives as long as the process, mirroring
-/// how the Claude session behaves across restarts.
-async fn start_client(workdir: &Path) -> Result<PiRpcClient, String> {
+/// Spawns `pi --mode rpc` for the conversation, working in `workdir`, on the
+/// chosen `provider`/`model`. The session stays in memory (`--no-session`):
+/// the history lives as long as the process, mirroring how the Claude
+/// session behaves across restarts.
+async fn start_client(workdir: &Path, provider: &str, model: &str) -> Result<PiRpcClient, String> {
     if !workdir.exists() {
         return Err(format!(
             "pi couldn't start: the folder {} doesn't exist.",
@@ -184,8 +263,8 @@ async fn start_client(workdir: &Path) -> Result<PiRpcClient, String> {
     }
     let builder = PiCliBuilder::new()
         .no_session(true)
-        .provider(PI_PROVIDER)
-        .model(PI_MODEL)
+        .provider(provider)
+        .model(model)
         .working_directory(workdir);
     match PiRpcClient::spawn(builder).await {
         Ok(client) => Ok(client),
@@ -288,7 +367,7 @@ mod tests {
     fn session_answers_a_prompt() {
         let dir = std::env::temp_dir().join(format!("multicoder-pi-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (session, mut events) = PiSession::start(&dir);
+        let (session, mut events) = PiSession::start(&dir, PI_PROVIDER, PI_MODEL);
         session.send("Reply with exactly one word: pong");
 
         let (text, done) = runtime().block_on(async {
@@ -317,5 +396,22 @@ mod tests {
             "no pong in the reply: {text:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live smoke test: lists pi's available models against the installed pi
+    /// CLI (needs `pi` on PATH). Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn lists_available_models() {
+        let mut results = list_models();
+        let models = runtime()
+            .block_on(results.recv())
+            .expect("the model list closed without a result")
+            .expect("list_models failed");
+        assert!(
+            models.iter().any(|model| model.provider == PI_PROVIDER),
+            "no {PI_PROVIDER} model in the catalog: {models:?}"
+        );
     }
 }

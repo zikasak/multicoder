@@ -2717,6 +2717,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "pi-codes",
+ "serde_json",
  "tokio",
  "unicode-segmentation",
  "uuid",

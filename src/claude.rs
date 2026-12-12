@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use claude_codes::io::{ContentDelta, StreamEvent};
-use claude_codes::{AsyncClient, ClaudeCliBuilder, ClaudeOutput};
+use claude_codes::{AsyncClient, ClaudeCliBuilder, ClaudeModel, ClaudeOutput};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -43,16 +43,19 @@ pub struct ClaudeSession {
 }
 
 impl ClaudeSession {
-    /// Starts a session whose agent works in `workdir`. The CLI process
-    /// spawns lazily, on the first prompt. Returns the handle plus the event
-    /// stream for the UI to listen on.
-    pub fn start(workdir: &Path) -> (Self, mpsc::UnboundedReceiver<ClaudeEvent>) {
+    /// Starts a session whose agent works in `workdir` on the given model.
+    /// The CLI process spawns lazily, on the first prompt. Returns the handle
+    /// plus the event stream for the UI to listen on.
+    pub fn start(
+        workdir: &Path,
+        model: ClaudeModel,
+    ) -> (Self, mpsc::UnboundedReceiver<ClaudeEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let workdir = workdir.to_path_buf();
-        runtime().spawn(run_session(workdir, prompts_rx, events_tx));
+        runtime().spawn(run_session(workdir, model, prompts_rx, events_tx));
         (
             Self {
                 id,
@@ -89,6 +92,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// closing the prompt channel.
 async fn run_session(
     workdir: PathBuf,
+    model: ClaudeModel,
     mut prompts: mpsc::UnboundedReceiver<String>,
     events: mpsc::UnboundedSender<ClaudeEvent>,
 ) {
@@ -102,7 +106,7 @@ async fn run_session(
             restart = !client.is_alive();
         }
         let (mut client, session_uuid) = if restart {
-            match start_client(&workdir).await {
+            match start_client(&workdir, &model).await {
                 Ok(session) => session,
                 Err(err) => {
                     let _ = events.send(ClaudeEvent::Failed(err));
@@ -125,9 +129,9 @@ async fn run_session(
     }
 }
 
-/// Spawns the CLI in `workdir` and pairs it with the session id its turns are
-/// stamped with.
-async fn start_client(workdir: &Path) -> Result<(AsyncClient, Uuid), String> {
+/// Spawns the CLI in `workdir` on `model` and pairs it with the session id
+/// its turns are stamped with.
+async fn start_client(workdir: &Path, model: &ClaudeModel) -> Result<(AsyncClient, Uuid), String> {
     if !workdir.exists() {
         return Err(format!(
             "Claude couldn't start: the folder {} doesn't exist.",
@@ -137,7 +141,8 @@ async fn start_client(workdir: &Path) -> Result<(AsyncClient, Uuid), String> {
     let session_uuid = Uuid::new_v4();
     let builder = ClaudeCliBuilder::new()
         .working_directory(workdir)
-        .include_partial_messages(true);
+        .include_partial_messages(true)
+        .model(model.cli_arg());
     match AsyncClient::from_builder(builder).await {
         Ok(client) => Ok((client, session_uuid)),
         Err(err) => Err(format!("Claude couldn't start: {err}")),
@@ -212,7 +217,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("multicoder-claude-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (session, mut events) = ClaudeSession::start(&dir);
+        let (session, mut events) = ClaudeSession::start(&dir, ClaudeModel::Sonnet);
         session.send("Reply with exactly one word: pong");
 
         let (text, done) = runtime().block_on(async {
