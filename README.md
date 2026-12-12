@@ -16,6 +16,6 @@ cargo run
 
 ## Conversations
 
-Each conversation runs a [Claude Code](https://docs.anthropic.com/en/docs/claude-code) session in its project folder or worktree, driven through the [`claude-codes`](https://github.com/meawoppl/rust-code-agent-sdks) crate. Assistant replies stream into the conversation token by token; prompts sent while a turn is running queue up and are answered in order.
+Each conversation runs a coding agent — [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [pi](https://github.com/earendil-works/pi), chosen before the first prompt — in its project folder or worktree, driven through the [`claude-codes`](https://github.com/meawoppl/rust-code-agent-sdks) and [`pi-codes`](https://github.com/meawoppl/rust-code-agent-sdks) crates. Assistant replies stream into the conversation token by token; prompts sent while a turn is running queue up and are answered in order.
 
-Requires the `claude` CLI to be installed and signed in.
+Requires the `claude` CLI (installed and signed in) or the `pi` CLI (Node 22+, with a configured provider) to be installed.
