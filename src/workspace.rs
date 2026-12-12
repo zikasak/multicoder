@@ -75,21 +75,6 @@ enum AgentModel {
 }
 
 impl AgentModel {
-    /// The model a freshly created conversation of `kind` runs on.
-    fn default_for(kind: AgentKind) -> Self {
-        match kind {
-            AgentKind::Claude => Self::Claude {
-                model: ClaudeModel::Sonnet,
-                thinking: ThinkingEffort::Off,
-            },
-            AgentKind::Pi => Self::Pi {
-                provider: pi::PI_PROVIDER.into(),
-                model: pi::PI_MODEL.into(),
-                thinking: ThinkingEffort::Off,
-            },
-        }
-    }
-
     /// A short label naming the model, for the header badge.
     fn label(&self) -> SharedString {
         match self {
@@ -267,7 +252,10 @@ impl Conversation {
             prompt.set_submittable(true, cx);
             prompt
         });
-        let model = AgentModel::default_for(AgentKind::Claude);
+        let model = AgentModel::Claude {
+            model: ClaudeModel::Sonnet,
+            thinking: ThinkingEffort::Off,
+        };
         let (provider, name, thinking) = selector_info(&model);
         prompt.update(cx, |prompt, cx| {
             prompt.set_selector_info(provider, name, thinking, true, cx)
@@ -643,15 +631,15 @@ impl Workspace {
                             provider,
                             model,
                             thinking,
-                        } => (provider.to_string(), model.to_string(), *thinking),
-                        AgentModel::Claude { .. } => (
-                            pi::PI_PROVIDER.to_string(),
-                            pi::PI_MODEL.to_string(),
-                            ThinkingEffort::Off,
-                        ),
+                        } => (Some(provider.clone()), Some(model.clone()), *thinking),
+                        AgentModel::Claude { .. } => (None, None, ThinkingEffort::Off),
                     };
-                    let (session, rx) =
-                        PiSession::start(&path, &provider, &model, pi_thinking_level(thinking));
+                    let (session, rx) = PiSession::start(
+                        &path,
+                        provider.as_ref().map(SharedString::as_str),
+                        model.as_ref().map(SharedString::as_str),
+                        pi_thinking_level(thinking),
+                    );
                     (Backend::Pi(session), AgentStream::Pi(rx))
                 }
             };
