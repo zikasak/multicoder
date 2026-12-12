@@ -19,13 +19,9 @@ use pi_codes::{InputDisposition, PiCliBuilder, PiMessage, PiRpcClient, RpcComman
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-/// The provider and model a pi conversation runs on unless the user picks
-/// another in the model picker. The default is pinned explicitly because
-/// pi's RPC-mode default resolution lands on the anthropic account, whose
-/// rate limit these turns routinely exceed; omlx is the local server that
-/// answers them.
-pub const PI_PROVIDER: &str = "omlx";
-pub const PI_MODEL: &str = "Qwen4-35B-A3B-oQ3e-mtp-coherent";
+// The provider and model a pi conversation runs on come from the CLI's
+// catalog via the picker; nothing is pinned in code, so a conversation with
+// no choice runs on pi's own default.
 
 /// A model pi can run, as listed by the CLI's catalog.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +32,8 @@ pub struct PiModel {
     pub id: String,
     /// The model's display name.
     pub name: String,
+    /// Whether the model reasons, and so accepts thinking levels.
+    pub reasoning: bool,
 }
 
 /// Lists the models pi can run across its configured providers. Spawns a
@@ -84,6 +82,10 @@ async fn fetch_models() -> Result<Vec<PiModel>, String> {
                         provider: model.get("provider")?.as_str()?.to_string(),
                         id: model.get("id")?.as_str()?.to_string(),
                         name: model.get("name")?.as_str()?.to_string(),
+                        reasoning: model
+                            .get("reasoning")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     })
                 })
                 .collect()
@@ -117,23 +119,33 @@ pub struct PiSession {
 }
 
 impl PiSession {
-    /// Starts a session whose agent works in `workdir` on the given
-    /// provider and model. The CLI process spawns lazily, on the first
-    /// prompt. Returns the handle plus the event stream for the UI to listen
-    /// on.
+    /// Starts a session whose agent works in `workdir`, at the given pi
+    /// thinking level. With no provider and model pair the CLI resolves its
+    /// own default; the picker normally passes both. The CLI process spawns
+    /// lazily, on the first prompt. Returns the handle plus the event stream
+    /// for the UI to listen on.
     pub fn start(
         workdir: &Path,
-        provider: &str,
-        model: &str,
+        provider: Option<&str>,
+        model: Option<&str>,
+        thinking: &str,
     ) -> (Self, mpsc::UnboundedReceiver<PiEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let workdir = workdir.to_path_buf();
-        let provider = provider.to_string();
-        let model = model.to_string();
-        runtime().spawn(run_session(workdir, provider, model, prompts_rx, events_tx));
+        let provider = provider.map(str::to_string);
+        let model = model.map(str::to_string);
+        let thinking = thinking.to_string();
+        runtime().spawn(run_session(
+            workdir,
+            provider,
+            model,
+            thinking,
+            prompts_rx,
+            events_tx,
+        ));
         (
             Self {
                 id,
@@ -183,8 +195,9 @@ enum Turn {
 /// closing the prompt channel.
 async fn run_session(
     workdir: PathBuf,
-    provider: String,
-    model: String,
+    provider: Option<String>,
+    model: Option<String>,
+    thinking: String,
     mut prompts: mpsc::UnboundedReceiver<String>,
     events: mpsc::UnboundedSender<PiEvent>,
 ) {
@@ -194,7 +207,16 @@ async fn run_session(
     // broke.
     let mut client: Option<PiRpcClient> = None;
     while let Some(prompt) = prompts.recv().await {
-        answer_prompt(&mut client, &workdir, &provider, &model, &prompt, &events).await;
+        answer_prompt(
+            &mut client,
+            &workdir,
+            provider.as_deref(),
+            model.as_deref(),
+            &thinking,
+            &prompt,
+            &events,
+        )
+        .await;
     }
     if let Some(client) = client {
         let _ = client.shutdown().await;
@@ -210,15 +232,16 @@ async fn run_session(
 async fn answer_prompt(
     client: &mut Option<PiRpcClient>,
     workdir: &Path,
-    provider: &str,
-    model: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    thinking: &str,
     prompt: &str,
     events: &mpsc::UnboundedSender<PiEvent>,
 ) {
     for attempt in 0..=1 {
         let mut turn_client = match client.take() {
             Some(client) => client,
-            None => match start_client(workdir, provider, model).await {
+            None => match start_client(workdir, provider, model, thinking).await {
                 Ok(client) => client,
                 Err(err) => {
                     let _ = events.send(PiEvent::Failed(err));
@@ -254,18 +277,26 @@ async fn answer_prompt(
 /// chosen `provider`/`model`. The session stays in memory (`--no-session`):
 /// the history lives as long as the process, mirroring how the Claude
 /// session behaves across restarts.
-async fn start_client(workdir: &Path, provider: &str, model: &str) -> Result<PiRpcClient, String> {
+async fn start_client(
+    workdir: &Path,
+    provider: Option<&str>,
+    model: Option<&str>,
+    thinking: &str,
+) -> Result<PiRpcClient, String> {
     if !workdir.exists() {
         return Err(format!(
             "pi couldn't start: the folder {} doesn't exist.",
             workdir.display()
         ));
     }
-    let builder = PiCliBuilder::new()
+    let mut builder = PiCliBuilder::new()
         .no_session(true)
-        .provider(provider)
-        .model(model)
+        .thinking(thinking)
         .working_directory(workdir);
+    // Without a chosen pair the CLI resolves its own default model.
+    if let (Some(provider), Some(model)) = (provider, model) {
+        builder = builder.provider(provider).model(model);
+    }
     match PiRpcClient::spawn(builder).await {
         Ok(client) => Ok(client),
         Err(err) => Err(format!("pi couldn't start: {err}")),
@@ -367,35 +398,56 @@ mod tests {
     fn session_answers_a_prompt() {
         let dir = std::env::temp_dir().join(format!("multicoder-pi-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (session, mut events) = PiSession::start(&dir, PI_PROVIDER, PI_MODEL);
-        session.send("Reply with exactly one word: pong");
+        // Nothing is pinned in code, so the test walks the catalog until a
+        // model answers: which one works depends on the machine's providers
+        // and account.
+        let models = runtime()
+            .block_on(list_models().recv())
+            .expect("the model list closed without a result")
+            .expect("list_models failed");
+        assert!(!models.is_empty(), "the catalog lists no models");
 
-        let (text, done) = runtime().block_on(async {
-            let mut text = String::new();
-            let mut done = false;
-            while let Some(event) = events.recv().await {
-                match event {
-                    PiEvent::Delta(delta) => text.push_str(&delta),
-                    PiEvent::TurnDone => {
-                        done = true;
-                        break;
+        let mut problems = Vec::new();
+        for model in models.iter().take(8) {
+            let (session, mut events) =
+                PiSession::start(&dir, Some(&model.provider), Some(&model.id), "off");
+            session.send("Reply with exactly one word: pong");
+
+            let (text, done, failed) = runtime().block_on(async {
+                let mut text = String::new();
+                let mut done = false;
+                let mut failed = None;
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PiEvent::Delta(delta) => text.push_str(&delta),
+                        PiEvent::TurnDone => {
+                            done = true;
+                            break;
+                        }
+                        PiEvent::Failed(err) => {
+                            failed = Some(err);
+                            break;
+                        }
+                        PiEvent::TurnStart => {}
                     }
-                    PiEvent::Failed(err) => panic!("session failed: {err}"),
-                    PiEvent::TurnStart => {}
                 }
-            }
-            (text, done)
-        });
-        // Dropping the session closes the prompt channel; the task takes the
-        // CLI down with it.
-        drop(session);
+                (text, done, failed)
+            });
+            // Dropping the session closes the prompt channel; the task takes
+            // the CLI down with it.
+            drop(session);
 
-        assert!(done, "the turn never completed");
-        assert!(
-            text.to_lowercase().contains("pong"),
-            "no pong in the reply: {text:?}"
-        );
+            if done && text.to_lowercase().contains("pong") {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            problems.push(match failed {
+                Some(err) => format!("{}: {err}", model.id),
+                None => format!("{}: no pong in the reply: {text:?}", model.id),
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
+        panic!("no catalog model answered a prompt:\n{}", problems.join("\n"));
     }
 
     /// Live smoke test: lists pi's available models against the installed pi
@@ -410,8 +462,8 @@ mod tests {
             .expect("the model list closed without a result")
             .expect("list_models failed");
         assert!(
-            models.iter().any(|model| model.provider == PI_PROVIDER),
-            "no {PI_PROVIDER} model in the catalog: {models:?}"
+            !models.is_empty(),
+            "the catalog lists no models"
         );
     }
 }
