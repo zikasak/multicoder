@@ -1069,7 +1069,9 @@ impl Workspace {
         conversation.model = model;
         let (provider, name, thinking) = selector_info(&conversation.model);
         conversation.prompt.update(cx, |prompt, cx| {
-            prompt.set_selector_info(provider, name, thinking, false, cx)
+            // The conversation has not started yet, so the chip stays openable:
+            // picking a model is not the last word on it.
+            prompt.set_selector_info(provider, name, thinking, true, cx)
         });
         self.close_modal(window, cx);
     }

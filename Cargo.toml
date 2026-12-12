@@ -16,6 +16,12 @@ uuid = { version = "1", features = ["v4"] }
 # Parses pi's `get_available_models` RPC payload for the model picker.
 serde_json = "1"
 
+[features]
+# gpui's in-process harness, which powers the editing tests in `text_area`.
+# Off by default so an ordinary build stays free of criterion, proptest and
+# plotters. Run them with `cargo test --features test-support`.
+test-support = ["gpui/test-support"]
+
 # GPUI is slow to render unoptimized; build dependencies with optimizations
 # even in dev builds so scrolling and typing stay fluid.
 [profile.dev.package."*"]
