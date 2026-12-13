@@ -499,12 +499,14 @@ fn restart_into(bundle: &Path) -> Result<(), String> {
 /// returns on success.
 #[cfg(not(target_os = "macos"))]
 fn restart_into(exe: &Path) -> Result<(), String> {
-    Command::new(exe).exec().map_err(|err| {
-        format!(
-            "the update is installed, but the app could not be restarted: {err} — \
-             open MultiCoder again to run the new version"
-        )
-    })
+    // `exec` hands back the `std::io::Error` directly rather than a `Result`,
+    // and only ever does so on failure — on success the process image has
+    // already been replaced and this line is never reached.
+    let err = Command::new(exe).exec();
+    Err(format!(
+        "the update is installed, but the app could not be restarted: {err} — \
+         open MultiCoder again to run the new version"
+    ))
 }
 
 /// Removes the backup a previous update left behind — the replaced bundle
