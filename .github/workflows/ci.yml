@@ -181,7 +181,13 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum multicoder-* > SHA256SUMS.txt
+          # Mirror the release step's upload globs (dist/*.tar.gz, dist/*.zip):
+          # the updater aborts an install when a downloaded asset has no line
+          # in this manifest, and a lowercase multicoder-* glob would silently
+          # skip the macOS archive, which is named MultiCoder-*.zip. The globs
+          # stay bare (no ./) so sha256sum records the bare file names the
+          # updater matches assets against.
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attach release artifacts
