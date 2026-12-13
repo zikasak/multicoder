@@ -21,7 +21,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use claude_codes::io::{ContentDelta, StreamEvent};
-use claude_codes::{AsyncClient, ClaudeCliBuilder, ClaudeModel, ClaudeOutput, EffortLevel};
+use claude_codes::{
+    AsyncClient, ClaudeCliBuilder, ClaudeModel, ClaudeOutput, EffortLevel, PermissionMode,
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -45,7 +47,31 @@ pub enum ClaudeEvent {
 pub struct ClaudeSession {
     /// Matches streamed events back to the conversation that owns them.
     pub id: usize,
-    prompts: mpsc::UnboundedSender<String>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+/// What the UI asks of a running session. Both kinds share one channel so
+/// they apply in the order they were sent: a permission change made while
+/// a turn runs takes effect for the prompts queued after it, never for the
+/// turn already underway.
+enum Command {
+    Prompt(String),
+    AllowEdits(bool),
+}
+
+/// The CLI permission mode for the conversation's edit switch. With edits
+/// allowed the CLI accepts file edits without asking; otherwise it runs in
+/// its default mode, where — with no permission prompt wired up in
+/// stream-json mode — every edit request is denied, so the agent can read
+/// and answer but not change files. The mode is passed explicitly either
+/// way, so a `defaultMode` in the user's Claude settings can't silently
+/// grant more than the switch shows.
+fn permission_mode(allow_edits: bool) -> PermissionMode {
+    if allow_edits {
+        PermissionMode::AcceptEdits
+    } else {
+        PermissionMode::Default
+    }
 }
 
 impl ClaudeSession {
@@ -58,26 +84,32 @@ impl ClaudeSession {
     /// `resume`, the CLI restores the transcript it persisted for that id —
     /// what a conversation does when it continues after a restart — and
     /// without it the id starts a fresh session, pinned so later starts can
-    /// resume it.
+    /// resume it. `allow_edits` is the conversation's edit switch; see
+    /// [`permission_mode`].
     pub fn start(
         workdir: &Path,
         model: ClaudeModel,
         effort: Option<EffortLevel>,
         session_id: Uuid,
         resume: bool,
+        allow_edits: bool,
     ) -> (Self, mpsc::UnboundedReceiver<ClaudeEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let workdir = workdir.to_path_buf();
-        runtime().spawn(run_session(
-            workdir, model, effort, session_id, resume, prompts_rx, events_tx,
-        ));
+        let run = ClaudeRun {
+            workdir,
+            model,
+            effort,
+            allow_edits,
+        };
+        runtime().spawn(run_session(run, session_id, resume, prompts_rx, events_tx));
         (
             Self {
                 id,
-                prompts: prompts_tx,
+                commands: prompts_tx,
             },
             events_rx,
         )
@@ -86,8 +118,24 @@ impl ClaudeSession {
     /// Queues the next prompt. Prompts arriving while a turn is running wait
     /// in the channel; the session answers them in order.
     pub fn send(&self, text: &str) {
-        let _ = self.prompts.send(text.to_string());
+        let _ = self.commands.send(Command::Prompt(text.to_string()));
     }
+
+    /// Flips the conversation's edit switch. The CLI fixes its permission
+    /// mode at spawn, so a change stops the running process once the turn
+    /// in progress ends; the next prompt respawns it, resuming the same
+    /// session under the new mode, so the history carries over.
+    pub fn set_allow_edits(&self, allow: bool) {
+        let _ = self.commands.send(Command::AllowEdits(allow));
+    }
+}
+
+/// What a Claude session spawns its CLI with.
+struct ClaudeRun {
+    workdir: PathBuf,
+    model: ClaudeModel,
+    effort: Option<EffortLevel>,
+    allow_edits: bool,
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -109,12 +157,10 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// and takes the process down with it — when the UI drops the conversation,
 /// closing the prompt channel.
 async fn run_session(
-    workdir: PathBuf,
-    model: ClaudeModel,
-    effort: Option<EffortLevel>,
+    mut run: ClaudeRun,
     session_id: Uuid,
     resume: bool,
-    mut prompts: mpsc::UnboundedReceiver<String>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<ClaudeEvent>,
 ) {
     let mut session: Option<(AsyncClient, Uuid)> = None;
@@ -124,7 +170,22 @@ async fn run_session(
     // of a blank one. `None` after a failed start, so the next prompt
     // begins a fresh session rather than retrying a broken one.
     let mut next_start = Some((session_id, resume));
-    while let Some(prompt) = prompts.recv().await {
+    while let Some(command) = commands.recv().await {
+        let prompt = match command {
+            Command::Prompt(prompt) => prompt,
+            Command::AllowEdits(allow) => {
+                if allow != run.allow_edits {
+                    run.allow_edits = allow;
+                    // The mode is a spawn flag: stop the process so the
+                    // next prompt respawns — resuming the same session —
+                    // under the new one.
+                    if let Some((client, _)) = session.take() {
+                        let _ = client.shutdown().await;
+                    }
+                }
+                continue;
+            }
+        };
         // Reuse the CLI when it is still alive; otherwise (re)start a
         // session, so a crash or a failed start doesn't silence the
         // conversation.
@@ -134,7 +195,7 @@ async fn run_session(
         }
         let (mut client, session_uuid) = if restart {
             let (session_id, resume) = next_start.unwrap_or_else(|| (Uuid::new_v4(), false));
-            match start_client(&workdir, &model, effort.as_ref(), session_id, resume).await {
+            match start_client(&run, session_id, resume).await {
                 Ok(session) => {
                     next_start = Some((session_id, true));
                     session
@@ -166,12 +227,11 @@ async fn run_session(
 /// so the session persists under it for later resumes. Returns the client
 /// paired with the session id its turns are stamped with.
 async fn start_client(
-    workdir: &Path,
-    model: &ClaudeModel,
-    effort: Option<&EffortLevel>,
+    run: &ClaudeRun,
     session_id: Uuid,
     resume: bool,
 ) -> Result<(AsyncClient, Uuid), String> {
+    let workdir = run.workdir.as_path();
     if !workdir.exists() {
         return Err(format!(
             "Claude couldn't start: the folder {} doesn't exist.",
@@ -181,13 +241,14 @@ async fn start_client(
     let mut builder = ClaudeCliBuilder::new()
         .working_directory(workdir)
         .include_partial_messages(true)
-        .model(model.cli_arg());
+        .model(run.model.cli_arg())
+        .permission_mode(permission_mode(run.allow_edits));
     if resume {
         builder = builder.resume(Some(session_id.to_string()));
     } else {
         builder = builder.session_id(session_id);
     }
-    if let Some(level) = effort {
+    if let Some(level) = &run.effort {
         builder = builder.effort(level.clone());
     }
     match AsyncClient::from_builder(builder).await {
@@ -291,8 +352,14 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("multicoder-claude-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (session, mut events) =
-            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, Uuid::new_v4(), false);
+        let (session, mut events) = ClaudeSession::start(
+            &dir,
+            ClaudeModel::Sonnet,
+            None,
+            Uuid::new_v4(),
+            false,
+            false,
+        );
         let text = answer_one_turn(&session, &mut events, "Reply with exactly one word: pong");
         // Dropping the session closes the prompt channel; the task takes the
         // CLI down with it.
@@ -322,7 +389,7 @@ mod tests {
 
         // The "first app run": teach the session a word.
         let (session, mut events) =
-            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, false);
+            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, false, false);
         let first = answer_one_turn(
             &session,
             &mut events,
@@ -335,7 +402,7 @@ mod tests {
         // The "second app run": resume the same id and ask for recall —
         // only the CLI's persisted history can answer this.
         let (session, mut events) =
-            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, true);
+            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, true, false);
         let resumed = answer_one_turn(
             &session,
             &mut events,

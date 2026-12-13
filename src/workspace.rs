@@ -200,6 +200,14 @@ impl Backend {
             Self::Pi(session) => session.send(text),
         }
     }
+
+    /// Passes the conversation's edit switch on to the running session.
+    fn set_allow_edits(&self, allow: bool) {
+        match self {
+            Self::Claude(session) => session.set_allow_edits(allow),
+            Self::Pi(session) => session.set_allow_edits(allow),
+        }
+    }
 }
 
 /// A conversation's agent event stream, from whichever backend drives it.
@@ -248,6 +256,10 @@ struct Conversation {
     /// a restart resumes the agent's own history instead of beginning over.
     /// `None` until the conversation's first prompt.
     agent_session_id: Option<String>,
+    /// Whether the agent may edit files. Off by default; unlike the model,
+    /// it can change mid-conversation — the session picks it up before the
+    /// next prompt.
+    allow_edits: bool,
     /// The conversation's agent session, started with its first prompt.
     agent: Option<Backend>,
     /// Assistant text accumulating for the turn in progress.
@@ -293,6 +305,7 @@ impl Conversation {
             agent_kind,
             model,
             agent_session_id: None,
+            allow_edits: false,
             agent: None,
             streaming: None,
             scroll_handle: ScrollHandle::new(),
@@ -541,6 +554,7 @@ impl Workspace {
                             Conversation::new(stored.title.clone(), messages, model, cx);
                         conversation.db_id = stored.id;
                         conversation.agent_session_id = stored.agent_session_id.clone();
+                        conversation.allow_edits = stored.allow_edits;
                         if let Some((path, branch)) = &stored.worktree {
                             conversation = conversation.in_worktree(path.clone(), branch.clone());
                         }
@@ -655,6 +669,7 @@ impl Workspace {
                         claude_effort(conversation.model.thinking()),
                         session_id,
                         resume,
+                        conversation.allow_edits,
                     );
                     (Backend::Claude(session), AgentStream::Claude(rx))
                 }
@@ -673,6 +688,7 @@ impl Workspace {
                         model.as_ref().map(SharedString::as_str),
                         pi_thinking_level(thinking),
                         &session_id_text,
+                        conversation.allow_edits,
                     );
                     (Backend::Pi(session), AgentStream::Pi(rx))
                 }
@@ -1058,6 +1074,28 @@ impl Workspace {
         let db_id = conversation.db_id;
         self.projects[selection.project].conversations[selection.conversation].workdir = workdir;
         self.store.set_conversation_worktree(db_id, stored_worktree);
+        cx.notify();
+    }
+
+    /// Flips whether a conversation's agent may edit files. A running
+    /// session hears about it too, and applies it from the next prompt on.
+    fn set_allow_edits(&mut self, selection: Selection, allow: bool, cx: &mut Context<Self>) {
+        let Some(conversation) = self
+            .projects
+            .get_mut(selection.project)
+            .and_then(|project| project.conversations.get_mut(selection.conversation))
+        else {
+            return;
+        };
+        if conversation.allow_edits == allow {
+            return;
+        }
+        conversation.allow_edits = allow;
+        if let Some(agent) = &conversation.agent {
+            agent.set_allow_edits(allow);
+        }
+        self.store
+            .set_conversation_allow_edits(conversation.db_id, allow);
         cx.notify();
     }
 
@@ -1901,7 +1939,12 @@ impl Workspace {
 
     /// Title bar of the main area: what the conversation is, which agent
     /// drives it, and where that agent works.
-    fn render_header(project: &Project, conversation: &Conversation) -> impl IntoElement {
+    fn render_header(
+        selection: Selection,
+        project: &Project,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         // Badge naming the agent driving a started conversation.
         let agent_badge = conversation.agent.as_ref().map(|_| {
             div()
@@ -1977,6 +2020,7 @@ impl Workspace {
                             .child(display_path(conversation.path(project))),
                     ),
             )
+            .child(Self::render_edits_switch(selection, conversation, cx))
             .children(agent_badge)
             .child(
                 badge
@@ -1988,6 +2032,45 @@ impl Workspace {
                     .rounded_md()
                     .text_xs(),
             )
+    }
+
+    /// The conversation's edit switch: a toggle that lets its agent change
+    /// files, or keeps it read-only. Always available, since a session
+    /// picks up a change before its next prompt.
+    fn render_edits_switch(
+        selection: Selection,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let on = conversation.allow_edits;
+        let track = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .w(px(26.))
+            .h(px(14.))
+            .p(px(2.))
+            .rounded_full()
+            .when(on, |this| this.justify_end().bg(rgb(0xa6e3a1)))
+            .when(!on, |this| this.bg(rgb(0x45475a)))
+            .child(div().size(px(10.)).rounded_full().bg(rgb(0x1e1e2e)));
+        div()
+            .id("allow-edits")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .text_xs()
+            .cursor_pointer()
+            .bg(rgb(0x181825))
+            .text_color(if on { rgb(0xcdd6f4) } else { rgb(0x9399b2) })
+            .hover(|style| style.text_color(rgb(0xcdd6f4)))
+            .child(track)
+            .child("Allow edits")
+            .on_click(cx.listener(move |this, _, _, cx| this.set_allow_edits(selection, !on, cx)))
     }
 
     /// Lets a conversation that hasn't started choose between the project
@@ -2123,7 +2206,7 @@ impl Render for Workspace {
         }) {
             None => main,
             Some((selection, project, conversation)) => {
-                let main = main.child(Self::render_header(project, conversation));
+                let main = main.child(Self::render_header(selection, project, conversation, cx));
                 let prompt = conversation.prompt.clone();
                 if conversation.messages.is_empty() {
                     // New conversation: the prompt is centered, with the

@@ -117,8 +117,24 @@ pub enum PiEvent {
 pub struct PiSession {
     /// Matches streamed events back to the conversation that owns them.
     pub id: usize,
-    prompts: mpsc::UnboundedSender<String>,
+    commands: mpsc::UnboundedSender<Command>,
 }
+
+/// What the UI asks of a running session. Both kinds share one channel so
+/// they apply in the order they were sent: a permission change made while
+/// a turn runs takes effect for the prompts queued after it, never for the
+/// turn already underway.
+enum Command {
+    Prompt(String),
+    AllowEdits(bool),
+}
+
+/// pi's file-writing tools, which the conversation's edit switch gates. pi
+/// has no approval prompt of its own — its tools always run — so the
+/// switch works on the tool set instead: off excludes them, on adds them
+/// back to the tools the session would run with.
+const EDIT_TOOLS: &str = "edit,write";
+const EDIT_TOOLS_ADDED: &str = "+edit,+write";
 
 impl PiSession {
     /// Starts a session whose agent works in `workdir`, at the given pi
@@ -131,12 +147,16 @@ impl PiSession {
     /// the id's existing session when there is one — what a conversation
     /// does when it continues after a restart — and creates it otherwise,
     /// persisting the transcript under it for later resumes.
+    ///
+    /// `allow_edits` is the conversation's edit switch: off, the agent runs
+    /// without pi's `edit` and `write` tools.
     pub fn start(
         workdir: &Path,
         provider: Option<&str>,
         model: Option<&str>,
         thinking: &str,
         session_id: &str,
+        allow_edits: bool,
     ) -> (Self, mpsc::UnboundedReceiver<PiEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -153,12 +173,13 @@ impl PiSession {
             model,
             thinking,
             session_id,
+            allow_edits,
         };
         runtime().spawn(run_session(run, prompts_rx, events_tx));
         (
             Self {
                 id,
-                prompts: prompts_tx,
+                commands: prompts_tx,
             },
             events_rx,
         )
@@ -167,7 +188,15 @@ impl PiSession {
     /// Queues the next prompt. Prompts arriving while a turn is running wait
     /// in the channel; the session answers them in order.
     pub fn send(&self, text: &str) {
-        let _ = self.prompts.send(text.to_string());
+        let _ = self.commands.send(Command::Prompt(text.to_string()));
+    }
+
+    /// Flips the conversation's edit switch. pi fixes its tool set at
+    /// spawn, so a change stops the running process once the turn in
+    /// progress ends; the next prompt respawns it on the same session id,
+    /// so the history carries over under the new tool set.
+    pub fn set_allow_edits(&self, allow: bool) {
+        let _ = self.commands.send(Command::AllowEdits(allow));
     }
 }
 
@@ -199,17 +228,16 @@ enum Turn {
     Broken(String),
 }
 
-/// Owns the session's CLI process for the conversation's lifetime. Ends —
-/// and takes the process down with it — when the UI drops the conversation,
-/// closing the prompt channel.
 /// What a pi session runs as: the folder its agent works in, the model
-/// that drives it, and the session id its transcript persists under.
+/// that drives it, the session id its transcript persists under, and
+/// whether its agent may edit files.
 struct PiRun {
     workdir: PathBuf,
     provider: Option<String>,
     model: Option<String>,
     thinking: String,
     session_id: String,
+    allow_edits: bool,
 }
 
 impl PiRun {
@@ -228,6 +256,14 @@ impl PiRun {
             .thinking(&self.thinking)
             .working_directory(&self.workdir)
             .session_id(&self.session_id);
+        // A resumed session starts from the tools it last had active, so
+        // allowing edits adds the tools back explicitly rather than relying
+        // on the defaults.
+        builder = if self.allow_edits {
+            builder.tools(EDIT_TOOLS_ADDED)
+        } else {
+            builder.exclude_tools(EDIT_TOOLS)
+        };
         // Without a chosen pair the CLI resolves its own default model.
         if let (Some(provider), Some(model)) = (self.provider.as_deref(), self.model.as_deref()) {
             builder = builder.provider(provider).model(model);
@@ -243,8 +279,8 @@ impl PiRun {
 /// and takes the process down with it — when the UI drops the conversation,
 /// closing the prompt channel.
 async fn run_session(
-    run: PiRun,
-    mut prompts: mpsc::UnboundedReceiver<String>,
+    mut run: PiRun,
+    mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<PiEvent>,
 ) {
     // The conversation's live pi process, kept between prompts so the
@@ -252,8 +288,21 @@ async fn run_session(
     // resuming the same persisted session — when this is `None`: after a
     // crash, a failed start, or a turn that broke.
     let mut client: Option<PiRpcClient> = None;
-    while let Some(prompt) = prompts.recv().await {
-        answer_prompt(&mut client, &run, &prompt, &events).await;
+    while let Some(command) = commands.recv().await {
+        match command {
+            Command::Prompt(prompt) => answer_prompt(&mut client, &run, &prompt, &events).await,
+            Command::AllowEdits(allow) => {
+                if allow != run.allow_edits {
+                    run.allow_edits = allow;
+                    // The tool set is a spawn flag: stop the process so the
+                    // next prompt respawns — on the same session — with the
+                    // new one.
+                    if let Some(client) = client.take() {
+                        let _ = client.shutdown().await;
+                    }
+                }
+            }
+        }
     }
     if let Some(client) = client {
         let _ = client.shutdown().await;
@@ -451,6 +500,7 @@ mod tests {
                 Some(&model.id),
                 "off",
                 &Uuid::new_v4().to_string(),
+                false,
             );
             let (text, done, failed) =
                 answer_one_turn(&session, &mut events, "Reply with exactly one word: pong");
@@ -501,6 +551,7 @@ mod tests {
                 Some(&model.id),
                 "off",
                 &session_id,
+                false,
             );
             let (_first, done, failed) = answer_one_turn(
                 &session,
@@ -525,6 +576,7 @@ mod tests {
                 Some(&model.id),
                 "off",
                 &session_id,
+                false,
             );
             let (resumed, done, failed) = answer_one_turn(
                 &session,
