@@ -107,22 +107,26 @@ jobs:
           fi
           set -euo pipefail
           workdir="$(mktemp -d)"
+          renders="$workdir/renders"
           iconset="$workdir/AppIcon.iconset"
-          mkdir -p "$iconset"
+          # iconutil does not create missing parent directories for -o, and
+          # dist/ is not created until the bundling step below; create it here.
+          # Renders go outside the iconset so it holds only the ten icon files.
+          mkdir -p "$renders" "$iconset" dist
           for size in 16 32 64 128 256 512 1024; do
             rsvg-convert -w "$size" -h "$size" assets/icon.svg \
-              > "$iconset/render_$size.png"
+              > "$renders/render_$size.png"
           done
-          cp "$iconset/render_16.png"   "$iconset/icon_16x16.png"
-          cp "$iconset/render_32.png"   "$iconset/icon_16x16@2x.png"
-          cp "$iconset/render_32.png"   "$iconset/icon_32x32.png"
-          cp "$iconset/render_64.png"   "$iconset/icon_32x32@2x.png"
-          cp "$iconset/render_128.png"  "$iconset/icon_128x128.png"
-          cp "$iconset/render_256.png"  "$iconset/icon_128x128@2x.png"
-          cp "$iconset/render_256.png"  "$iconset/icon_256x256.png"
-          cp "$iconset/render_512.png"  "$iconset/icon_256x256@2x.png"
-          cp "$iconset/render_512.png"  "$iconset/icon_512x512.png"
-          cp "$iconset/render_1024.png" "$iconset/icon_512x512@2x.png"
+          cp "$renders/render_16.png"   "$iconset/icon_16x16.png"
+          cp "$renders/render_32.png"   "$iconset/icon_16x16@2x.png"
+          cp "$renders/render_32.png"   "$iconset/icon_32x32.png"
+          cp "$renders/render_64.png"   "$iconset/icon_32x32@2x.png"
+          cp "$renders/render_128.png"  "$iconset/icon_128x128.png"
+          cp "$renders/render_256.png"  "$iconset/icon_128x128@2x.png"
+          cp "$renders/render_256.png"  "$iconset/icon_256x256.png"
+          cp "$renders/render_512.png"  "$iconset/icon_256x256@2x.png"
+          cp "$renders/render_512.png"  "$iconset/icon_512x512.png"
+          cp "$renders/render_1024.png" "$iconset/icon_512x512@2x.png"
           iconutil -c icns "$iconset" -o dist/AppIcon.icns
 
       - name: Bundle, ad-hoc sign, and verify
