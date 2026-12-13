@@ -1,0 +1,775 @@
+//! SQLite persistence for projects, conversations and messages.
+//!
+//! The database lives at `~/.multicoder/multicoder.db`, next to the
+//! `~/.multicoder/worktrees` folder conversations check out into. Everything
+//! the sidebar shows — which projects are open, their conversations, the
+//! conversation history, the agent and model a conversation runs, and where
+//! its agent works — is written here as it happens, so a restart restores the
+//! workspace exactly.
+//!
+//! # Threading
+//!
+//! [`Store`] wraps a [`rusqlite::Connection`], which is `Send` but not
+//! `Sync`, and every statement here runs synchronously on the GPUI main
+//! thread. The writes are single-row inserts and updates on a local file, so
+//! they stay well under a frame budget; nothing in this module is allowed to
+//! grow into work that would justify moving the connection off-thread.
+//!
+//! # Failure handling
+//!
+//! A store that cannot be opened — a home directory that cannot be written,
+//! a corrupt database — degrades to a disabled store: loads come back empty
+//! and writes log to stderr and do nothing, so the app still runs, just
+//! without persistence. Callers never have to handle a failed write.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use claude_codes::ClaudeModel;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::text_area::ThinkingEffort;
+
+/// The database file, relative to the home directory.
+const DB_FILE: &str = ".multicoder/multicoder.db";
+
+/// The schema version this build writes. Bump it, and add a migration step
+/// to [`migrate`], whenever the tables below change.
+const SCHEMA_VERSION: i64 = 2;
+
+/// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
+/// derived, not stored: conversations sort by `updated_at` (bumped whenever
+/// they become active), projects by insertion, newest first.
+const SCHEMA_V1: &str = "
+CREATE TABLE projects (
+    id       INTEGER PRIMARY KEY,
+    path     TEXT    NOT NULL UNIQUE,
+    expanded INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE conversations (
+    id             INTEGER PRIMARY KEY,
+    project_id     INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title          TEXT    NOT NULL,
+    agent_kind     TEXT    NOT NULL,
+    claude_model   TEXT,
+    pi_provider    TEXT,
+    pi_model       TEXT,
+    thinking       TEXT    NOT NULL DEFAULT 'off',
+    worktree_path  TEXT,
+    worktree_branch TEXT,
+    updated_at     REAL    NOT NULL
+);
+
+CREATE INDEX conversations_project ON conversations(project_id);
+
+CREATE TABLE messages (
+    id              INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role            TEXT    NOT NULL,
+    text            TEXT    NOT NULL
+);
+
+CREATE INDEX messages_conversation ON messages(conversation_id);
+";
+
+/// Schema version 2: the CLI session id a conversation's agent runs under.
+/// Both CLIs persist every session under an id, so storing it lets a later
+/// start resume the agent's own transcript instead of beginning over.
+const SCHEMA_V2: &str = "
+ALTER TABLE conversations ADD COLUMN agent_session_id TEXT;
+";
+
+/// Which agent a stored conversation runs, and how. Mirrors the workspace's
+/// `AgentModel`; the strings are the crate's own model aliases, so an alias
+/// that resolves to a newer model in a later CLI keeps working.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoredAgent {
+    Claude {
+        model: ClaudeModel,
+        thinking: ThinkingEffort,
+    },
+    Pi {
+        provider: String,
+        model: String,
+        thinking: ThinkingEffort,
+    },
+}
+
+impl StoredAgent {
+    fn agent_kind(&self) -> &'static str {
+        match self {
+            Self::Claude { .. } => "claude",
+            Self::Pi { .. } => "pi",
+        }
+    }
+
+    fn thinking(&self) -> ThinkingEffort {
+        match self {
+            Self::Claude { thinking, .. } | Self::Pi { thinking, .. } => *thinking,
+        }
+    }
+}
+
+/// Who wrote a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredRole {
+    User,
+    Assistant,
+}
+
+impl StoredRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "assistant" => Self::Assistant,
+            _ => Self::User,
+        }
+    }
+}
+
+/// One stored message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredMessage {
+    pub role: StoredRole,
+    pub text: String,
+}
+
+/// A stored conversation with its history.
+pub struct StoredConversation {
+    pub id: i64,
+    pub title: String,
+    pub agent: StoredAgent,
+    /// The id of the CLI session this conversation's agent runs under, once
+    /// it has started. `None` until the first prompt, or when the store is
+    /// disabled.
+    pub agent_session_id: Option<String>,
+    /// Where the agent works: the worktree checkout (path, branch), or
+    /// `None` for the project folder itself.
+    pub worktree: Option<(PathBuf, String)>,
+    /// Oldest first.
+    pub messages: Vec<StoredMessage>,
+}
+
+/// A stored project with its conversations, most recent first.
+pub struct StoredProject {
+    pub id: i64,
+    pub path: PathBuf,
+    pub expanded: bool,
+    pub conversations: Vec<StoredConversation>,
+}
+
+/// The thinking effort as stored. Unknown or future levels fall back to
+/// `Off` rather than failing the load.
+fn thinking_to_str(thinking: ThinkingEffort) -> &'static str {
+    match thinking {
+        ThinkingEffort::Off => "off",
+        ThinkingEffort::Low => "low",
+        ThinkingEffort::Medium => "medium",
+        ThinkingEffort::High => "high",
+        ThinkingEffort::ExtraHigh => "xhigh",
+    }
+}
+
+fn thinking_from_str(text: &str) -> ThinkingEffort {
+    match text {
+        "low" => ThinkingEffort::Low,
+        "medium" => ThinkingEffort::Medium,
+        "high" => ThinkingEffort::High,
+        "xhigh" => ThinkingEffort::ExtraHigh,
+        _ => ThinkingEffort::Off,
+    }
+}
+
+/// Milliseconds since the epoch, as a float. Used for `updated_at` so the
+/// sidebar can sort conversations by recency without relying on the SQL
+/// clock's one-second `strftime` resolution.
+fn now_millis() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as f64)
+        .unwrap_or_default()
+}
+
+/// The default database path: `~/.multicoder/multicoder.db`.
+pub fn default_path() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(DB_FILE)
+}
+
+/// The app's persistent store. See the module docs for the threading and
+/// failure model.
+pub struct Store {
+    conn: Option<Connection>,
+}
+
+impl Store {
+    /// Opens the default database, creating it if needed.
+    pub fn open() -> Self {
+        Self::open_at(&default_path())
+    }
+
+    /// Opens the database at `path`, creating its parent folder and the
+    /// schema if needed. A path that cannot be opened yields a disabled
+    /// store rather than an error: the app keeps running without
+    /// persistence.
+    pub fn open_at(path: &Path) -> Self {
+        let opened = Self::open_inner(path);
+        match opened {
+            Ok(conn) => Self { conn: Some(conn) },
+            Err(err) => {
+                eprintln!("store: cannot open {}: {err}", path.display());
+                Self { conn: None }
+            }
+        }
+    }
+
+    fn open_inner(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        // Foreign keys are off by default in SQLite; the cascade deletes
+        // below depend on them being on.
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        migrate(&conn)?;
+        Ok(conn)
+    }
+
+    /// All projects with their conversations and message history. Projects
+    /// come newest-first; within a project, conversations are most-recently
+    /// active first and messages are oldest first.
+    pub fn load_projects(&self) -> Vec<StoredProject> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Vec::new();
+        };
+        let mut projects = Vec::new();
+        let mut project_rows = conn
+            .prepare("SELECT id, path, expanded FROM projects ORDER BY id DESC")
+            .expect("store: project query");
+        let found = project_rows
+            .query_map([], |row| {
+                Ok(StoredProject {
+                    id: row.get("id")?,
+                    path: PathBuf::from(row.get::<_, String>("path")?),
+                    expanded: row.get::<_, i64>("expanded")? != 0,
+                    conversations: Vec::new(),
+                })
+            })
+            .expect("store: project query");
+        for project in found.flatten() {
+            projects.push(project);
+        }
+
+        let mut conversation_rows = conn
+            .prepare(
+                "SELECT id, project_id, title, agent_kind, claude_model, pi_provider, \
+                 pi_model, thinking, worktree_path, worktree_branch, agent_session_id \
+                 FROM conversations WHERE project_id = ?1 \
+                 ORDER BY updated_at DESC, id DESC",
+            )
+            .expect("store: conversation query");
+        for project in &mut projects {
+            let found = conversation_rows
+                .query_map(params![project.id], |row| {
+                    let claude_model: Option<String> = row.get("claude_model")?;
+                    let pi_provider: Option<String> = row.get("pi_provider")?;
+                    let pi_model: Option<String> = row.get("pi_model")?;
+                    let thinking = thinking_from_str(&row.get::<_, String>("thinking")?);
+                    let agent = match row.get::<_, String>("agent_kind")?.as_str() {
+                        "pi" => StoredAgent::Pi {
+                            provider: pi_provider.unwrap_or_default(),
+                            model: pi_model.unwrap_or_default(),
+                            thinking,
+                        },
+                        _ => StoredAgent::Claude {
+                            // An unknown or missing alias falls back to the
+                            // floating `sonnet` alias, never a hard failure.
+                            model: claude_model
+                                .map(|alias| ClaudeModel::from(alias.as_str()))
+                                .unwrap_or(ClaudeModel::Sonnet),
+                            thinking,
+                        },
+                    };
+                    let worktree = match (
+                        row.get::<_, Option<String>>("worktree_path")?,
+                        row.get::<_, Option<String>>("worktree_branch")?,
+                    ) {
+                        (Some(path), Some(branch)) => Some((PathBuf::from(path), branch)),
+                        _ => None,
+                    };
+                    Ok(StoredConversation {
+                        id: row.get("id")?,
+                        title: row.get("title")?,
+                        agent,
+                        agent_session_id: row.get("agent_session_id")?,
+                        worktree,
+                        messages: Vec::new(),
+                    })
+                })
+                .expect("store: conversation query");
+            for conversation in found.flatten() {
+                project.conversations.push(conversation);
+            }
+        }
+
+        let mut message_rows = conn
+            .prepare("SELECT role, text FROM messages WHERE conversation_id = ?1 ORDER BY id")
+            .expect("store: message query");
+        for project in &mut projects {
+            for conversation in &mut project.conversations {
+                let found = message_rows
+                    .query_map(params![conversation.id], |row| {
+                        Ok(StoredMessage {
+                            role: StoredRole::parse(&row.get::<_, String>("role")?),
+                            text: row.get("text")?,
+                        })
+                    })
+                    .expect("store: message query");
+                for message in found.flatten() {
+                    conversation.messages.push(message);
+                }
+            }
+        }
+
+        projects
+    }
+
+    /// Adds a project folder and returns its id, or `None` when the store
+    /// is disabled or the folder is already stored (its existing id comes
+    /// back instead).
+    pub fn insert_project(&self, path: &Path) -> Option<i64> {
+        let conn = self.conn.as_ref()?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM projects WHERE path = ?1",
+                params![path.to_string_lossy().as_ref()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("store: project lookup");
+        if let Some(id) = existing {
+            return Some(id);
+        }
+        conn.execute(
+            "INSERT INTO projects (path) VALUES (?1)",
+            params![path.to_string_lossy().as_ref()],
+        )
+        .map(|_| conn.last_insert_rowid())
+        .map_err(|err| Self::report("insert project", &err))
+        .ok()
+    }
+
+    /// Remembers whether a project's conversation list is expanded.
+    pub fn set_project_expanded(&self, id: i64, expanded: bool) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let result = conn.execute(
+            "UPDATE projects SET expanded = ?1 WHERE id = ?2",
+            params![i64::from(expanded), id],
+        );
+        if let Err(err) = result {
+            Self::report("update project", &err);
+        }
+    }
+
+    /// Adds a conversation to a project and returns its id. `updated_at`
+    /// starts at now, so a fresh conversation sorts to the top of its
+    /// project.
+    pub fn insert_conversation(
+        &self,
+        project_id: i64,
+        title: &str,
+        agent: &StoredAgent,
+    ) -> Option<i64> {
+        let conn = self.conn.as_ref()?;
+        let (claude_model, pi_provider, pi_model) = match agent {
+            StoredAgent::Claude { model, .. } => (Some(model.cli_arg().to_string()), None, None),
+            StoredAgent::Pi {
+                provider, model, ..
+            } => (None, Some(provider.clone()), Some(model.clone())),
+        };
+        let result = conn.execute(
+            "INSERT INTO conversations \
+             (project_id, title, agent_kind, claude_model, pi_provider, pi_model, \
+              thinking, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                project_id,
+                title,
+                agent.agent_kind(),
+                claude_model,
+                pi_provider,
+                pi_model,
+                thinking_to_str(agent.thinking()),
+                now_millis(),
+            ],
+        );
+        match result {
+            Ok(_) => Some(conn.last_insert_rowid()),
+            Err(err) => {
+                Self::report("insert conversation", &err);
+                None
+            }
+        }
+    }
+
+    /// Remembers a conversation's agent and model after the picker changes
+    /// them.
+    pub fn set_conversation_agent(&self, id: i64, agent: &StoredAgent) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let (claude_model, pi_provider, pi_model) = match agent {
+            StoredAgent::Claude { model, .. } => (Some(model.cli_arg().to_string()), None, None),
+            StoredAgent::Pi {
+                provider, model, ..
+            } => (None, Some(provider.clone()), Some(model.clone())),
+        };
+        let result = conn.execute(
+            "UPDATE conversations \
+             SET agent_kind = ?1, claude_model = ?2, pi_provider = ?3, pi_model = ?4, \
+                 thinking = ?5 \
+             WHERE id = ?6",
+            params![
+                agent.agent_kind(),
+                claude_model,
+                pi_provider,
+                pi_model,
+                thinking_to_str(agent.thinking()),
+                id,
+            ],
+        );
+        if let Err(err) = result {
+            Self::report("update conversation agent", &err);
+        }
+    }
+
+    /// Sets or clears the worktree a conversation's agent works in.
+    pub fn set_conversation_worktree(&self, id: i64, worktree: Option<(PathBuf, String)>) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let (path, branch) = match worktree {
+            Some((path, branch)) => (Some(path.to_string_lossy().to_string()), Some(branch)),
+            None => (None, None),
+        };
+        let result = conn.execute(
+            "UPDATE conversations SET worktree_path = ?1, worktree_branch = ?2 WHERE id = ?3",
+            params![path, branch, id],
+        );
+        if let Err(err) = result {
+            Self::report("update conversation worktree", &err);
+        }
+    }
+
+    /// Stores a conversation's title once its first prompt names it.
+    pub fn rename_conversation(&self, id: i64, title: &str) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let result = conn.execute(
+            "UPDATE conversations SET title = ?1 WHERE id = ?2",
+            params![title, id],
+        );
+        if let Err(err) = result {
+            Self::report("rename conversation", &err);
+        }
+    }
+
+    /// Bumps a conversation's recency so it sorts to the top of its project,
+    /// the way the sidebar moves it when it becomes active.
+    pub fn touch_conversation(&self, id: i64) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let result = conn.execute(
+            "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+            params![now_millis(), id],
+        );
+        if let Err(err) = result {
+            Self::report("touch conversation", &err);
+        }
+    }
+
+    /// Remembers the id of the CLI session a conversation's agent runs
+    /// under, so a start after a restart can resume that session — and the
+    /// transcript the CLI persisted for it — instead of beginning over.
+    pub fn set_conversation_agent_session(&self, id: i64, session_id: &str) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let result = conn.execute(
+            "UPDATE conversations SET agent_session_id = ?1 WHERE id = ?2",
+            params![session_id, id],
+        );
+        if let Err(err) = result {
+            Self::report("set conversation session", &err);
+        }
+    }
+
+    /// Appends a message to a conversation's history and marks the
+    /// conversation as the most recently active.
+    pub fn insert_message(&self, conversation_id: i64, role: StoredRole, text: &str) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let result = conn.execute(
+            "INSERT INTO messages (conversation_id, role, text) VALUES (?1, ?2, ?3)",
+            params![conversation_id, role.as_str(), text],
+        );
+        if let Err(err) = result {
+            Self::report("insert message", &err);
+            return;
+        }
+        self.touch_conversation(conversation_id);
+    }
+
+    /// Logs a failed write. The app keeps running; the change is simply not
+    /// persisted.
+    fn report(what: &str, err: &rusqlite::Error) {
+        eprintln!("store: {what} failed: {err}");
+    }
+}
+
+/// Brings an existing database up to [`SCHEMA_VERSION`], creating it from
+/// scratch when empty. Each step only ever adds to the schema; a future
+/// version bumps [`SCHEMA_VERSION`] and appends its migration here.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
+        conn.execute_batch(SCHEMA_V1)?;
+    }
+    if version < 2 {
+        conn.execute_batch(SCHEMA_V2)?;
+    }
+    if version < SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixed session id, so the round-trip test can assert the exact
+    /// string survives a restart.
+    const SESSION_ID: &str = "0f1e2d3c-4b5a-9876-fedc-ba9876543210";
+
+    fn temp_store(name: &str) -> (Store, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("multicoder-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.db");
+        let store = Store::open_at(&path);
+        (store, path)
+    }
+
+    #[test]
+    fn projects_conversations_and_messages_round_trip() {
+        let (store, path) = temp_store("round-trip");
+        let project_id = store
+            .insert_project(Path::new("/tmp/code/app"))
+            .expect("project stored");
+        let agent = StoredAgent::Claude {
+            model: ClaudeModel::Opus,
+            thinking: ThinkingEffort::High,
+        };
+        let conversation = store
+            .insert_conversation(project_id, "New conversation", &agent)
+            .expect("conversation stored");
+        store.insert_message(conversation, StoredRole::User, "hello");
+        store.insert_message(conversation, StoredRole::Assistant, "hi there");
+        store.rename_conversation(conversation, "hello");
+        store.set_conversation_worktree(
+            conversation,
+            Some((
+                PathBuf::from("/tmp/wt/app"),
+                "multicoder/conversation-1".to_string(),
+            )),
+        );
+        store.set_conversation_agent(
+            conversation,
+            &StoredAgent::Pi {
+                provider: "omlx".into(),
+                model: "some-model".into(),
+                thinking: ThinkingEffort::Off,
+            },
+        );
+        store.set_conversation_agent_session(conversation, SESSION_ID);
+        store.set_project_expanded(project_id, false);
+
+        // Reopen the same file, the way a restart would.
+        let store = Store::open_at(&path);
+        let projects = store.load_projects();
+        assert_eq!(projects.len(), 1);
+        let project = &projects[0];
+        assert_eq!(project.id, project_id);
+        assert_eq!(project.path, PathBuf::from("/tmp/code/app"));
+        assert!(!project.expanded);
+        assert_eq!(project.conversations.len(), 1);
+
+        let stored = &project.conversations[0];
+        // The row id survives the restart, so later updates still find it.
+        assert_eq!(stored.id, conversation);
+        assert_eq!(stored.title, "hello");
+        // The agent update replaces the one from creation.
+        assert_eq!(
+            stored.agent,
+            StoredAgent::Pi {
+                provider: "omlx".into(),
+                model: "some-model".into(),
+                thinking: ThinkingEffort::Off,
+            }
+        );
+        // The CLI session id survives, so the next start resumes it.
+        assert_eq!(stored.agent_session_id.as_deref(), Some(SESSION_ID));
+        assert_eq!(
+            stored.worktree,
+            Some((
+                PathBuf::from("/tmp/wt/app"),
+                "multicoder/conversation-1".to_string()
+            ))
+        );
+        assert_eq!(
+            stored.messages,
+            vec![
+                StoredMessage {
+                    role: StoredRole::User,
+                    text: "hello".into(),
+                },
+                StoredMessage {
+                    role: StoredRole::Assistant,
+                    text: "hi there".into(),
+                },
+            ]
+        );
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2() {
+        // A database written before the session-id column existed: opening
+        // it with this build must add the column and keep the data, or an
+        // upgrade would lose every stored conversation.
+        let dir =
+            std::env::temp_dir().join(format!("multicoder-store-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+            conn.execute("INSERT INTO projects (path) VALUES ('/tmp/code/app')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (project_id, title, agent_kind, thinking, updated_at) \
+                 VALUES (1, 'old conversation', 'claude', 'off', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open_at(&path);
+        let projects = store.load_projects();
+        assert_eq!(projects.len(), 1);
+        let conversation = &projects[0].conversations[0];
+        assert_eq!(conversation.title, "old conversation");
+        // The migrated column reads as empty until the next start fills it.
+        assert_eq!(conversation.agent_session_id, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn conversations_load_most_recently_active_first() {
+        let (store, path) = temp_store("ordering");
+        let project_id = store
+            .insert_project(Path::new("/tmp/code/app"))
+            .expect("project stored");
+        let agent = StoredAgent::Claude {
+            model: ClaudeModel::Sonnet,
+            thinking: ThinkingEffort::Off,
+        };
+        let older = store
+            .insert_conversation(project_id, "older", &agent)
+            .expect("conversation stored");
+        // Cross the SQL clock's millisecond boundary so the touch below is
+        // unambiguously newer than the inserts.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let newer = store
+            .insert_conversation(project_id, "newer", &agent)
+            .expect("conversation stored");
+
+        let order = |store: &Store| {
+            store.load_projects()[0]
+                .conversations
+                .iter()
+                .map(|conversation| conversation.id)
+                .collect::<Vec<_>>()
+        };
+        // Fresh conversations sort newest first.
+        assert_eq!(order(&store), vec![newer, older]);
+
+        // Touching the older one makes it the most recent, the way sending
+        // a prompt moves its conversation to the top of the sidebar.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.touch_conversation(older);
+        assert_eq!(order(&store), vec![older, newer]);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn disabled_store_degrades_to_empty() {
+        // A path whose parent is a regular file cannot be created; the store
+        // must disable itself instead of panicking, and the app keeps
+        // running without persistence.
+        let dir = std::env::temp_dir().join(format!("multicoder-store-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+
+        let store = Store::open_at(&blocker.join("store.db"));
+        assert!(store.load_projects().is_empty());
+        assert!(store.insert_project(Path::new("/tmp/code/app")).is_none());
+        store.set_project_expanded(1, true);
+        assert!(
+            store
+                .insert_conversation(
+                    1,
+                    "t",
+                    &StoredAgent::Claude {
+                        model: ClaudeModel::Sonnet,
+                        thinking: ThinkingEffort::Off,
+                    }
+                )
+                .is_none()
+        );
+        store.insert_message(1, StoredRole::User, "hello");
+        store.rename_conversation(1, "t");
+        store.touch_conversation(1);
+        store.set_conversation_worktree(1, None);
+        store.set_conversation_agent(
+            1,
+            &StoredAgent::Claude {
+                model: ClaudeModel::Sonnet,
+                thinking: ThinkingEffort::Off,
+            },
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

@@ -7,8 +7,10 @@
 //! task, which drives the [`PiRpcClient`] without any `block_on` from the
 //! app and pushes [`PiEvent`]s through an unbounded channel; the UI task
 //! awaits them with `recv().await`. The session keeps its pi process alive
-//! between prompts, so the conversation's history carries over; a crash or
-//! a failed start means the next prompt spawns a fresh session.
+//! between prompts, and pi persists the session on disk under the
+//! conversation's id: a start after an app restart — or after the process
+//! died — resumes that id, so the agent picks up with the history it
+//! already has instead of beginning over.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -124,11 +126,17 @@ impl PiSession {
     /// own default; the picker normally passes both. The CLI process spawns
     /// lazily, on the first prompt. Returns the handle plus the event stream
     /// for the UI to listen on.
+    ///
+    /// `session_id` is the pi session the conversation runs under: pi uses
+    /// the id's existing session when there is one — what a conversation
+    /// does when it continues after a restart — and creates it otherwise,
+    /// persisting the transcript under it for later resumes.
     pub fn start(
         workdir: &Path,
         provider: Option<&str>,
         model: Option<&str>,
         thinking: &str,
+        session_id: &str,
     ) -> (Self, mpsc::UnboundedReceiver<PiEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -138,14 +146,15 @@ impl PiSession {
         let provider = provider.map(str::to_string);
         let model = model.map(str::to_string);
         let thinking = thinking.to_string();
-        runtime().spawn(run_session(
+        let session_id = session_id.to_string();
+        let run = PiRun {
             workdir,
             provider,
             model,
             thinking,
-            prompts_rx,
-            events_tx,
-        ));
+            session_id,
+        };
+        runtime().spawn(run_session(run, prompts_rx, events_tx));
         (
             Self {
                 id,
@@ -193,30 +202,58 @@ enum Turn {
 /// Owns the session's CLI process for the conversation's lifetime. Ends —
 /// and takes the process down with it — when the UI drops the conversation,
 /// closing the prompt channel.
-async fn run_session(
+/// What a pi session runs as: the folder its agent works in, the model
+/// that drives it, and the session id its transcript persists under.
+struct PiRun {
     workdir: PathBuf,
     provider: Option<String>,
     model: Option<String>,
     thinking: String,
+    session_id: String,
+}
+
+impl PiRun {
+    /// Spawns `pi --mode rpc` for this run, under `session_id`. pi persists
+    /// the session on disk under that id, so a spawn after an app restart —
+    /// or after the process died — resumes the conversation's history
+    /// instead of beginning over.
+    async fn start_client(&self) -> Result<PiRpcClient, String> {
+        if !self.workdir.exists() {
+            return Err(format!(
+                "pi couldn't start: the folder {} doesn't exist.",
+                self.workdir.display()
+            ));
+        }
+        let mut builder = PiCliBuilder::new()
+            .thinking(&self.thinking)
+            .working_directory(&self.workdir)
+            .session_id(&self.session_id);
+        // Without a chosen pair the CLI resolves its own default model.
+        if let (Some(provider), Some(model)) = (self.provider.as_deref(), self.model.as_deref()) {
+            builder = builder.provider(provider).model(model);
+        }
+        match PiRpcClient::spawn(builder).await {
+            Ok(client) => Ok(client),
+            Err(err) => Err(format!("pi couldn't start: {err}")),
+        }
+    }
+}
+
+/// Owns the session's CLI process for the conversation's lifetime. Ends —
+/// and takes the process down with it — when the UI drops the conversation,
+/// closing the prompt channel.
+async fn run_session(
+    run: PiRun,
     mut prompts: mpsc::UnboundedReceiver<String>,
     events: mpsc::UnboundedSender<PiEvent>,
 ) {
     // The conversation's live pi process, kept between prompts so the
-    // session's history carries over. The next prompt spawns a fresh one
-    // when this is `None` — after a crash, a failed start, or a turn that
-    // broke.
+    // session's history carries over. The next prompt spawns a fresh one —
+    // resuming the same persisted session — when this is `None`: after a
+    // crash, a failed start, or a turn that broke.
     let mut client: Option<PiRpcClient> = None;
     while let Some(prompt) = prompts.recv().await {
-        answer_prompt(
-            &mut client,
-            &workdir,
-            provider.as_deref(),
-            model.as_deref(),
-            &thinking,
-            &prompt,
-            &events,
-        )
-        .await;
+        answer_prompt(&mut client, &run, &prompt, &events).await;
     }
     if let Some(client) = client {
         let _ = client.shutdown().await;
@@ -231,17 +268,14 @@ async fn run_session(
 /// twice.
 async fn answer_prompt(
     client: &mut Option<PiRpcClient>,
-    workdir: &Path,
-    provider: Option<&str>,
-    model: Option<&str>,
-    thinking: &str,
+    run: &PiRun,
     prompt: &str,
     events: &mpsc::UnboundedSender<PiEvent>,
 ) {
     for attempt in 0..=1 {
         let mut turn_client = match client.take() {
             Some(client) => client,
-            None => match start_client(workdir, provider, model, thinking).await {
+            None => match run.start_client().await {
                 Ok(client) => client,
                 Err(err) => {
                     let _ = events.send(PiEvent::Failed(err));
@@ -270,36 +304,6 @@ async fn answer_prompt(
                 return;
             }
         }
-    }
-}
-
-/// Spawns `pi --mode rpc` for the conversation, working in `workdir`, on the
-/// chosen `provider`/`model`. The session stays in memory (`--no-session`):
-/// the history lives as long as the process, mirroring how the Claude
-/// session behaves across restarts.
-async fn start_client(
-    workdir: &Path,
-    provider: Option<&str>,
-    model: Option<&str>,
-    thinking: &str,
-) -> Result<PiRpcClient, String> {
-    if !workdir.exists() {
-        return Err(format!(
-            "pi couldn't start: the folder {} doesn't exist.",
-            workdir.display()
-        ));
-    }
-    let mut builder = PiCliBuilder::new()
-        .no_session(true)
-        .thinking(thinking)
-        .working_directory(workdir);
-    // Without a chosen pair the CLI resolves its own default model.
-    if let (Some(provider), Some(model)) = (provider, model) {
-        builder = builder.provider(provider).model(model);
-    }
-    match PiRpcClient::spawn(builder).await {
-        Ok(client) => Ok(client),
-        Err(err) => Err(format!("pi couldn't start: {err}")),
     }
 }
 
@@ -388,6 +392,38 @@ async fn run_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    /// Drives one prompt to its end on the session runtime and returns the
+    /// streamed text, whether the turn completed, and any failure — a
+    /// catalog walk tries the next model when a turn fails.
+    fn answer_one_turn(
+        session: &PiSession,
+        events: &mut mpsc::UnboundedReceiver<PiEvent>,
+        prompt: &str,
+    ) -> (String, bool, Option<String>) {
+        session.send(prompt);
+        runtime().block_on(async {
+            let mut text = String::new();
+            let mut done = false;
+            let mut failed = None;
+            while let Some(event) = events.recv().await {
+                match event {
+                    PiEvent::Delta(delta) => text.push_str(&delta),
+                    PiEvent::TurnDone => {
+                        done = true;
+                        break;
+                    }
+                    PiEvent::Failed(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                    PiEvent::TurnStart => {}
+                }
+            }
+            (text, done, failed)
+        })
+    }
 
     /// Live smoke test: drives one real turn against the installed pi CLI
     /// (needs `pi` on PATH — Node 22+ — and the omlx provider's server up).
@@ -409,30 +445,15 @@ mod tests {
 
         let mut problems = Vec::new();
         for model in models.iter().take(8) {
-            let (session, mut events) =
-                PiSession::start(&dir, Some(&model.provider), Some(&model.id), "off");
-            session.send("Reply with exactly one word: pong");
-
-            let (text, done, failed) = runtime().block_on(async {
-                let mut text = String::new();
-                let mut done = false;
-                let mut failed = None;
-                while let Some(event) = events.recv().await {
-                    match event {
-                        PiEvent::Delta(delta) => text.push_str(&delta),
-                        PiEvent::TurnDone => {
-                            done = true;
-                            break;
-                        }
-                        PiEvent::Failed(err) => {
-                            failed = Some(err);
-                            break;
-                        }
-                        PiEvent::TurnStart => {}
-                    }
-                }
-                (text, done, failed)
-            });
+            let (session, mut events) = PiSession::start(
+                &dir,
+                Some(&model.provider),
+                Some(&model.id),
+                "off",
+                &Uuid::new_v4().to_string(),
+            );
+            let (text, done, failed) =
+                answer_one_turn(&session, &mut events, "Reply with exactly one word: pong");
             // Dropping the session closes the prompt channel; the task takes
             // the CLI down with it.
             drop(session);
@@ -447,7 +468,88 @@ mod tests {
             });
         }
         let _ = std::fs::remove_dir_all(&dir);
-        panic!("no catalog model answered a prompt:\n{}", problems.join("\n"));
+        panic!(
+            "no catalog model answered a prompt:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    /// Live smoke test: a conversation continues after an app restart —
+    /// restarting the session under the same id resumes the transcript pi
+    /// persisted for it, so the agent remembers turns from before the
+    /// restart. Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn session_resumes_after_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("multicoder-pi-resume-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let models = runtime()
+            .block_on(list_models().recv())
+            .expect("the model list closed without a result")
+            .expect("list_models failed");
+        assert!(!models.is_empty(), "the catalog lists no models");
+
+        let mut problems = Vec::new();
+        for model in models.iter().take(8) {
+            let session_id = Uuid::new_v4().to_string();
+            // The "first app run": teach the session a word.
+            let (session, mut events) = PiSession::start(
+                &dir,
+                Some(&model.provider),
+                Some(&model.id),
+                "off",
+                &session_id,
+            );
+            let (_first, done, failed) = answer_one_turn(
+                &session,
+                &mut events,
+                "Remember this secret word: durian. Reply with exactly: OK",
+            );
+            // Dropping the session takes the CLI down, like an app restart.
+            drop(session);
+            if !done {
+                problems.push(match failed {
+                    Some(err) => format!("{}: {err}", model.id),
+                    None => format!("{}: the first turn never completed", model.id),
+                });
+                continue;
+            }
+
+            // The "second app run": resume the same id and ask for recall —
+            // only pi's persisted history can answer this.
+            let (session, mut events) = PiSession::start(
+                &dir,
+                Some(&model.provider),
+                Some(&model.id),
+                "off",
+                &session_id,
+            );
+            let (resumed, done, failed) = answer_one_turn(
+                &session,
+                &mut events,
+                "What was the secret word I told you earlier? Reply with just that word.",
+            );
+            drop(session);
+
+            if done && resumed.to_lowercase().contains("durian") {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            problems.push(match failed {
+                Some(err) => format!("{}: {err}", model.id),
+                None => format!(
+                    "{}: the resumed session forgot the word: {resumed:?}",
+                    model.id
+                ),
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!(
+            "no catalog model resumed and recalled:\n{}",
+            problems.join("\n")
+        );
     }
 
     /// Live smoke test: lists pi's available models against the installed pi
@@ -461,9 +563,6 @@ mod tests {
             .block_on(results.recv())
             .expect("the model list closed without a result")
             .expect("list_models failed");
-        assert!(
-            !models.is_empty(),
-            "the catalog lists no models"
-        );
+        assert!(!models.is_empty(), "the catalog lists no models");
     }
 }
