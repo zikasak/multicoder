@@ -45,6 +45,12 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+// `Command::exec` swaps the running process for the updated binary on Linux.
+// The trait providing it is unix-only and only the non-macOS `restart_into`
+// uses it, so the import is gated the same way — an ungated import would be
+// unused (and warn) on macOS.
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::process::CommandExt;
 use std::time::Duration;
 
 use serde_json::Value;
