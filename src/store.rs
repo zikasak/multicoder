@@ -35,7 +35,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -78,6 +78,13 @@ CREATE INDEX messages_conversation ON messages(conversation_id);
 /// start resume the agent's own transcript instead of beginning over.
 const SCHEMA_V2: &str = "
 ALTER TABLE conversations ADD COLUMN agent_session_id TEXT;
+";
+
+/// Schema version 3: the conversation's edit switch. Off by default, so
+/// conversations from before the switch existed keep the read-only
+/// behaviour they had.
+const SCHEMA_V3: &str = "
+ALTER TABLE conversations ADD COLUMN allow_edits INTEGER NOT NULL DEFAULT 0;
 ";
 
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
@@ -153,6 +160,8 @@ pub struct StoredConversation {
     /// Where the agent works: the worktree checkout (path, branch), or
     /// `None` for the project folder itself.
     pub worktree: Option<(PathBuf, String)>,
+    /// Whether the conversation's agent may edit files.
+    pub allow_edits: bool,
     /// Oldest first.
     pub messages: Vec<StoredMessage>,
 }
@@ -271,7 +280,8 @@ impl Store {
         let mut conversation_rows = conn
             .prepare(
                 "SELECT id, project_id, title, agent_kind, claude_model, pi_provider, \
-                 pi_model, thinking, worktree_path, worktree_branch, agent_session_id \
+                 pi_model, thinking, worktree_path, worktree_branch, agent_session_id, \
+                 allow_edits \
                  FROM conversations WHERE project_id = ?1 \
                  ORDER BY updated_at DESC, id DESC",
             )
@@ -311,6 +321,7 @@ impl Store {
                         agent,
                         agent_session_id: row.get("agent_session_id")?,
                         worktree,
+                        allow_edits: row.get::<_, i64>("allow_edits")? != 0,
                         messages: Vec::new(),
                     })
                 })
@@ -516,6 +527,20 @@ impl Store {
         }
     }
 
+    /// Remembers a conversation's edit switch.
+    pub fn set_conversation_allow_edits(&self, id: i64, allow: bool) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let result = conn.execute(
+            "UPDATE conversations SET allow_edits = ?1 WHERE id = ?2",
+            params![i64::from(allow), id],
+        );
+        if let Err(err) = result {
+            Self::report("set conversation edits", &err);
+        }
+    }
+
     /// Appends a message to a conversation's history and marks the
     /// conversation as the most recently active.
     pub fn insert_message(&self, conversation_id: i64, role: StoredRole, text: &str) {
@@ -550,6 +575,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 2 {
         conn.execute_batch(SCHEMA_V2)?;
+    }
+    if version < 3 {
+        conn.execute_batch(SCHEMA_V3)?;
     }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -606,6 +634,7 @@ mod tests {
             },
         );
         store.set_conversation_agent_session(conversation, SESSION_ID);
+        store.set_conversation_allow_edits(conversation, true);
         store.set_project_expanded(project_id, false);
 
         // Reopen the same file, the way a restart would.
@@ -633,6 +662,7 @@ mod tests {
         );
         // The CLI session id survives, so the next start resumes it.
         assert_eq!(stored.agent_session_id.as_deref(), Some(SESSION_ID));
+        assert!(stored.allow_edits);
         assert_eq!(
             stored.worktree,
             Some((
@@ -658,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_database_migrates_to_v2() {
+    fn v1_database_migrates_to_current() {
         // A database written before the session-id column existed: opening
         // it with this build must add the column and keep the data, or an
         // upgrade would lose every stored conversation.
@@ -688,6 +718,8 @@ mod tests {
         assert_eq!(conversation.title, "old conversation");
         // The migrated column reads as empty until the next start fills it.
         assert_eq!(conversation.agent_session_id, None);
+        // Conversations from before the edit switch stay read-only.
+        assert!(!conversation.allow_edits);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -762,6 +794,7 @@ mod tests {
         store.rename_conversation(1, "t");
         store.touch_conversation(1);
         store.set_conversation_worktree(1, None);
+        store.set_conversation_allow_edits(1, true);
         store.set_conversation_agent(
             1,
             &StoredAgent::Claude {
