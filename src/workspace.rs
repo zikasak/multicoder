@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::claude::{ClaudeEvent, ClaudeSession};
+use crate::markdown;
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::store::{Store, StoredAgent, StoredRole};
@@ -1652,19 +1653,12 @@ impl Workspace {
         }
     }
 
-    /// Assistant text split into paragraphs, shared by finished messages and
-    /// the turn still streaming.
+    /// Assistant text rendered as markdown: headings, lists, code blocks and
+    /// inline styles, shared by finished messages and the turn still
+    /// streaming. Parsing is forgiving of half-written syntax, so a streaming
+    /// buffer renders as it grows.
     fn render_assistant_text(text: &str) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .text_color(rgb(0xbac2de))
-            .children(
-                text.split("\n\n")
-                    .map(|paragraph| div().child(SharedString::from(paragraph.to_string()))),
-            )
-            .into_any_element()
+        markdown::render_markdown(text)
     }
 
     /// The turn still streaming, rendered below the finished messages.
