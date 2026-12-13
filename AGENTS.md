@@ -19,7 +19,7 @@ cargo test -- --ignored                     # live smoke tests against the real 
 cargo test --features test-support <name>   # run a single test by name filter
 ```
 
-- The live tests (`session_answers_a_prompt` in `src/claude.rs` and `src/pi.rs`) need `claude` on PATH and signed in, or `pi` on PATH (Node 22+) with a working provider. The pi test expects the `omlx` provider's server to be running.
+- The live tests (`session_answers_a_prompt` in `src/claude.rs` and `src/pi.rs`) need `claude` on PATH and signed in, or `pi` on PATH (Node 22+) with a working provider. The pi test expects the `omlx` provider's server to be running. `live_check_latest` in `src/updater.rs` hits the GitHub releases API and needs network access.
 - `test-support` is off by default because `gpui/test-support` pulls in criterion, proptest and plotters.
 - `gpui_platform` uses `runtime_shaders` (so the Xcode Metal toolchain isn't needed) and `font-kit`. Dependencies are built at `opt-level = 2` even in dev builds, because unoptimized GPUI renders too slowly.
 
@@ -53,6 +53,14 @@ There is a single window, and its root view is `Workspace` (`src/workspace.rs`).
 **Text input (`src/text_area.rs`)** is a custom GPUI text editor built from scratch: an `EntityInputHandler` implementation, a custom `Element` for shaping, soft wrapping and painting, and grapheme-aware cursoring with `unicode-segmentation`. It converts between UTF-8 and UTF-16 offsets for the platform IME. The file also contains the model-picker modal (`model_modal`, which has provider rail, model and thinking columns and is rendered in a `Context<Workspace>`) and that modal's `SearchField` input. Key bindings depend on three key contexts, all set in `bind_keys`: `TextArea`, `ModelModal` and `SearchField`. Enter, Up, Down and Escape are deliberately left unbound in `SearchField` so that `ModelModal` handles them.
 
 **`src/scrollbar.rs`** is a custom scrollbar `Element` with smooth scrolling, used by both the conversation view and the text areas.
+
+**Updates (`src/updater.rs`)** self-update the app from this repository's GitHub releases. The sidebar footer carries the *check for updates* and *update* controls — hidden when the build runs outside an installed bundle (a `cargo run` build), because there is no installation to replace. A check fetches the latest release from the GitHub API and compares its tag with the compiled-in `CARGO_PKG_VERSION`; an update downloads the platform's release asset, verifies it against the release's `SHA256SUMS.txt`, extracts it (`ditto` for the macOS `.app` bundle, `tar` for the Linux binary), swaps the installation in place — keeping a `.old` backup that the next launch removes — and restarts onto the new version (`open -n` through a detached shell on macOS, `exec` on Linux). All blocking I/O runs on a dedicated `std::thread` and streams events back over an unbounded channel, the same shape the agent backends use; the UI task awaits the channel inside `cx.spawn_in`.
+
+## Releases
+
+Versioning is automated by [release-please](https://github.com/googleapis/release-please) (`.github/workflows/release-please.yml`): on every push to `main` it reads the Conventional Commits and keeps a `chore(main): release X.Y.Z` PR open that bumps the `version` in `Cargo.toml` and writes `CHANGELOG.md` (config in `release-please-config.json`, released versions tracked in `.release-please-manifest.json`). Merging that PR tags `vX.Y.Z` and creates the GitHub Release; the workflow then runs `ci.yml` against the tag via `workflow_dispatch` — GitHub does not trigger workflows for `GITHUB_TOKEN`-authored events, so the tag push alone would not — and `ci.yml`'s release job attaches the platform archives and `SHA256SUMS.txt` to that release, the assets the updater (`src/updater.rs`) installs from.
+
+The manifest starts at `0.0.0`, which release-please treats as "nothing released yet", so the first release is the rust strategy's initial version, `0.1.0`, matching `Cargo.toml`. Release PRs are opened with `GITHUB_TOKEN`, so they deliberately get no `pull_request` CI run; the merge to `main` runs CI.
 
 ## Conventions
 

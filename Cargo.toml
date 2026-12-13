@@ -22,6 +22,15 @@ rusqlite = "0.43"
 serde_json = "1"
 # Parses agent markdown output into styled elements (src/markdown.rs).
 pulldown-cmark = "0.13.6"
+# Blocking HTTP for the GitHub release check and update downloads
+# (src/updater.rs); runs on dedicated threads, never the main one.
+ureq = "3"
+# Compares the running version with the newest GitHub release tag
+# (src/updater.rs); already in the tree via gpui_platform_macos.
+semver = "1"
+# Verifies update downloads against the release's SHA256SUMS.txt
+# (src/updater.rs); already in the tree via gpui_platform_macos.
+sha2 = "0.11"
 
 [features]
 # gpui's in-process harness, which powers the editing tests in `text_area`.

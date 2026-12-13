@@ -4,6 +4,7 @@ mod pi;
 mod scrollbar;
 mod store;
 mod text_area;
+mod updater;
 mod workspace;
 
 use gpui::{
@@ -18,6 +19,11 @@ actions!(multicoder, [Quit]);
 
 fn main() {
     application().run(|cx: &mut App| {
+        // A previous update may have parked the installation it replaced at
+        // a `.old` backup path next to this one; now that the new version
+        // is running, that backup is garbage.
+        updater::cleanup_after_update();
+
         text_area::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());

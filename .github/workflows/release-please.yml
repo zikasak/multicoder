@@ -1,0 +1,47 @@
+name: release-please
+
+# The semantic-versioning bot. On every push to main it reads the Conventional
+# Commits and keeps a "chore(main): release X.Y.Z" PR open that bumps the
+# version in Cargo.toml and writes CHANGELOG.md (config in
+# release-please-config.json; released versions tracked in
+# .release-please-manifest.json). Merging that PR makes release-please tag
+# v<X.Y.Z> and create the GitHub Release.
+#
+# The manifest starts at 0.0.0, which release-please treats as "nothing
+# released yet", so the first release is the rust strategy's initial version,
+# 0.1.0 — matching the version in Cargo.toml.
+#
+# GitHub never lets GITHUB_TOKEN-authored events trigger workflows, so
+# release-please's tag push would not run ci.yml's release job (the build and
+# artifact upload). workflow_dispatch is exempt from that rule, so the step
+# below bridges it explicitly by running ci.yml against the new tag.
+#
+# Note: release PRs are opened with GITHUB_TOKEN, and GitHub deliberately does
+# not run pull_request workflows for those (loop prevention), so the release PR
+# itself gets no CI checks; the merge to main runs CI.
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and attach release artifacts
+        if: ${{ steps.release.outputs.release_created }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh workflow run ci.yml --ref "$TAG"
