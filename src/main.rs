@@ -1,6 +1,7 @@
 mod claude;
 mod pi;
 mod scrollbar;
+mod store;
 mod text_area;
 mod workspace;
 

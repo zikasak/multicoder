@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use crate::claude::{ClaudeEvent, ClaudeSession};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
+use crate::store::{Store, StoredAgent, StoredRole};
 use crate::text_area::{
     ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
     ThinkingEffort, ToggleSelector, model_modal,
@@ -87,6 +88,14 @@ impl AgentModel {
     fn thinking(&self) -> ThinkingEffort {
         match self {
             Self::Claude { thinking, .. } | Self::Pi { thinking, .. } => *thinking,
+        }
+    }
+
+    /// Which agent backend this model runs.
+    fn kind(&self) -> AgentKind {
+        match self {
+            Self::Claude { .. } => AgentKind::Claude,
+            Self::Pi { .. } => AgentKind::Pi,
         }
     }
 
@@ -221,6 +230,9 @@ enum Workdir {
 }
 
 struct Conversation {
+    /// The conversation's row in the store, or 0 when the store is
+    /// disabled and nothing is persisted.
+    db_id: i64,
     title: SharedString,
     workdir: Workdir,
     messages: Vec<Message>,
@@ -239,7 +251,15 @@ struct Conversation {
 }
 
 impl Conversation {
-    fn new(title: impl Into<SharedString>, messages: Vec<Message>, cx: &mut App) -> Self {
+    /// A conversation that has not started: `model` is what its agent runs
+    /// until the picker changes it, and the prompt's selector chip is
+    /// openable because nothing is fixed yet.
+    fn new(
+        title: impl Into<SharedString>,
+        messages: Vec<Message>,
+        model: AgentModel,
+        cx: &mut App,
+    ) -> Self {
         // Keep the prompt from crowding out the conversation above it.
         let max_height = if messages.is_empty() {
             PROMPT_MAX_HEIGHT_ALONE
@@ -252,19 +272,17 @@ impl Conversation {
             prompt.set_submittable(true, cx);
             prompt
         });
-        let model = AgentModel::Claude {
-            model: ClaudeModel::Sonnet,
-            thinking: ThinkingEffort::Off,
-        };
+        let agent_kind = model.kind();
         let (provider, name, thinking) = selector_info(&model);
         prompt.update(cx, |prompt, cx| {
             prompt.set_selector_info(provider, name, thinking, true, cx)
         });
         Self {
+            db_id: 0,
             title: title.into(),
             workdir: Workdir::Project,
             messages,
-            agent_kind: AgentKind::Claude,
+            agent_kind,
             model,
             agent: None,
             streaming: None,
@@ -275,7 +293,7 @@ impl Conversation {
     }
 
     fn untitled(cx: &mut App) -> Self {
-        Self::new("New conversation", Vec::new(), cx)
+        Self::new("New conversation", Vec::new(), default_model(), cx)
     }
 
     fn in_worktree(mut self, path: PathBuf, branch: impl Into<SharedString>) -> Self {
@@ -296,6 +314,8 @@ impl Conversation {
 }
 
 struct Project {
+    /// The project's row in the store, or 0 when the store is disabled.
+    db_id: i64,
     name: SharedString,
     path: PathBuf,
     /// Most recent first.
@@ -305,12 +325,13 @@ struct Project {
 
 impl Project {
     /// A project is named after its folder.
-    fn new(path: PathBuf, conversations: Vec<Conversation>) -> Self {
+    fn new(db_id: i64, path: PathBuf, conversations: Vec<Conversation>) -> Self {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         Self {
+            db_id,
             name: name.into(),
             path,
             conversations,
@@ -368,148 +389,56 @@ struct Selection {
     conversation: usize,
 }
 
-fn messages(turns: &[(Role, &str)]) -> Vec<Message> {
-    turns
-        .iter()
-        .map(|&(role, text)| Message {
-            role,
-            text: SharedString::from(text.to_string()),
-        })
-        .collect()
+/// The model a new conversation runs until its picker changes it: Claude's
+/// floating `sonnet` alias, with no extended thinking.
+fn default_model() -> AgentModel {
+    AgentModel::Claude {
+        model: ClaudeModel::Sonnet,
+        thinking: ThinkingEffort::Off,
+    }
 }
 
-/// Mock conversation history until conversations are persisted.
-fn mock_conversation() -> Vec<Message> {
-    let turns: [(Role, &str); 10] = [
-        (
-            Role::User,
-            "I want to build a desktop app for running several coding agents side by side. Where should I start?",
-        ),
-        (
-            Role::Assistant,
-            "Start with the shell: a window with a project sidebar on the left and a main area for the active project. \
-             Each project gets its own conversation history and a prompt box at the bottom.\n\n\
-             Once the layout feels right, we can wire the prompt up to an agent process and stream its output into the conversation.",
-        ),
-        (
-            Role::User,
-            "Which UI toolkit would you recommend for a Rust app that needs to stay fast with long transcripts?",
-        ),
-        (
-            Role::Assistant,
-            "GPUI is a good fit. It renders on the GPU, has a flexbox-style layout API, and is what the Zed editor is built on, \
-             so it is proven with large amounts of text.\n\n\
-             The trade-off is that it is still young: fewer ready-made widgets, so we will write a few things ourselves, \
-             like the multi-line text area and the scrollbar.",
-        ),
-        (Role::User, "Sounds good. Let's do the text area first."),
-        (
-            Role::Assistant,
-            "Done. The text area supports soft wrapping, selection with the mouse and keyboard, copy/cut/paste, \
-             and grows with its content up to 70% of the window height before it starts scrolling.",
-        ),
-        (
-            Role::User,
-            "Nice. Can the scrollbar be draggable too? Right now I can only use the wheel.",
-        ),
-        (
-            Role::Assistant,
-            "Yes. I added a small scrollbar element driven by the same scroll handle as the content. \
-             You can drag the thumb, click the track to jump, and it hides itself when everything fits.",
-        ),
-        (
-            Role::User,
-            "Great. Next I'd like each project to show its conversation above the prompt.",
-        ),
-        (
-            Role::Assistant,
-            "The conversation now fills the space above the prompt and scrolls on its own, \
-             while the prompt stays pinned to the bottom so it is always within reach.",
-        ),
-    ];
-    messages(&turns)
+/// A conversation's current model as the store writes it.
+fn stored_agent(model: &AgentModel) -> StoredAgent {
+    match model {
+        AgentModel::Claude { model, thinking } => StoredAgent::Claude {
+            model: model.clone(),
+            thinking: *thinking,
+        },
+        AgentModel::Pi {
+            provider,
+            model,
+            thinking,
+        } => StoredAgent::Pi {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            thinking: *thinking,
+        },
+    }
 }
 
-/// Mock projects and conversations until they are persisted.
-fn mock_projects(cx: &mut App) -> Vec<Project> {
-    let code = home_dir().join("code");
-    let worktrees = home_dir().join(".multicoder/worktrees");
-    vec![
-        Project::new(
-            code.join("multicoder"),
-            vec![
-                Conversation::new(
-                    "Workspace shell and conversation view",
-                    mock_conversation(),
-                    cx,
-                ),
-                Conversation::new(
-                    "Quit when the last window closes",
-                    messages(&[
-                        (
-                            Role::User,
-                            "Closing the window leaves the app running in the dock. Can it quit instead?",
-                        ),
-                        (
-                            Role::Assistant,
-                            "Sure. I subscribed to window-closed events and quit once no windows remain, \
-                             and bound cmd-q to a Quit action so the shortcut works too.",
-                        ),
-                    ]),
-                    cx,
-                )
-                .in_worktree(
-                    worktrees.join("multicoder/quit-on-close"),
-                    "multicoder/quit-on-close",
-                ),
-                Conversation::new(
-                    "Project scaffold",
-                    messages(&[
-                        (Role::User, "Set up a new Rust project with GPUI."),
-                        (
-                            Role::Assistant,
-                            "Created the crate with gpui and gpui_platform. Dependencies build with optimizations \
-                             even in dev so rendering stays smooth.",
-                        ),
-                    ]),
-                    cx,
-                ),
-            ],
-        ),
-        Project::new(
-            code.join("website"),
-            vec![Conversation::new(
-                "Landing page copy",
-                messages(&[
-                    (
-                        Role::User,
-                        "Draft a short hero section for the MultiCoder landing page.",
-                    ),
-                    (
-                        Role::Assistant,
-                        "Run every coding agent you use, side by side, in one fast native window.\n\n\
-                         Keep each project's conversations together and switch between them without losing your place.",
-                    ),
-                ]),
-                cx,
-            )
-            .in_worktree(
-                worktrees.join("website/hero-copy"),
-                "multicoder/hero-copy",
-            )],
-        ),
-        Project::new(code.join("api-server"), vec![Conversation::untitled(cx)]),
-        Project::new(
-            home_dir().join("Developer/cli-tools"),
-            vec![Conversation::untitled(cx)],
-        ),
-    ]
+/// A stored agent selection as the workspace's runtime model.
+fn agent_model_from_stored(stored: StoredAgent) -> AgentModel {
+    match stored {
+        StoredAgent::Claude { model, thinking } => AgentModel::Claude { model, thinking },
+        StoredAgent::Pi {
+            provider,
+            model,
+            thinking,
+        } => AgentModel::Pi {
+            provider: provider.into(),
+            model: model.into(),
+            thinking,
+        },
+    }
 }
 
 pub struct Workspace {
+    /// The database every project, conversation and message is written to.
+    store: Store,
     projects: Vec<Project>,
     selected: Option<Selection>,
-    /// Numbers the mock worktree branches.
+    /// Numbers worktree branches; seeded from the highest stored number.
     worktree_count: usize,
     /// pi's model catalog, filled lazily when a conversation picks pi.
     pi_models: PiModelsState,
@@ -527,13 +456,20 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = Store::open();
+        let projects = Self::load_projects(&store, cx);
+        // The most recently added project opens selected, with its first
+        // conversation; a store with nothing in it simply starts empty.
+        let selected = (!projects.is_empty()).then_some(Selection {
+            project: 0,
+            conversation: 0,
+        });
+        let worktree_count = Self::seed_worktree_count(&projects);
         let workspace = Self {
-            projects: mock_projects(cx),
-            selected: Some(Selection {
-                project: 0,
-                conversation: 0,
-            }),
-            worktree_count: 0,
+            store,
+            projects,
+            selected,
+            worktree_count,
             pi_models: PiModelsState::NotLoaded,
             modal_open: false,
             modal_rail: 0,
@@ -551,13 +487,74 @@ impl Workspace {
             }
         }
         // Re-render the modal's model list whenever the query changes.
-        cx.observe(&workspace.search.clone(), |_, _, cx| cx.notify()).detach();
+        cx.observe(&workspace.search.clone(), |_, _, cx| cx.notify())
+            .detach();
         workspace
     }
 
     fn watch_prompt(prompt: &Entity<TextArea>, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(prompt, window, Self::send).detach();
-        cx.subscribe_in(prompt, window, Self::on_selector_toggled).detach();
+        cx.subscribe_in(prompt, window, Self::on_selector_toggled)
+            .detach();
+    }
+
+    /// Rebuilds projects, conversations and message history from the store.
+    /// An empty or disabled store yields no projects; the user opens one.
+    fn load_projects(store: &Store, cx: &mut App) -> Vec<Project> {
+        store
+            .load_projects()
+            .into_iter()
+            .map(|stored_project| {
+                let conversations = stored_project
+                    .conversations
+                    .iter()
+                    .map(|stored| {
+                        let model = agent_model_from_stored(stored.agent.clone());
+                        let messages = stored
+                            .messages
+                            .iter()
+                            .map(|message| Message {
+                                role: match message.role {
+                                    StoredRole::User => Role::User,
+                                    StoredRole::Assistant => Role::Assistant,
+                                },
+                                text: SharedString::from(message.text.clone()),
+                            })
+                            .collect();
+                        let mut conversation =
+                            Conversation::new(stored.title.clone(), messages, model, cx);
+                        conversation.db_id = stored.id;
+                        if let Some((path, branch)) = &stored.worktree {
+                            conversation = conversation.in_worktree(path.clone(), branch.clone());
+                        }
+                        conversation
+                    })
+                    .collect();
+                let mut project =
+                    Project::new(stored_project.id, stored_project.path, conversations);
+                project.expanded = stored_project.expanded;
+                project
+            })
+            .collect()
+    }
+
+    /// Continues numbering worktree branches after the highest stored one,
+    /// so a fresh branch never reuses a name an earlier session took.
+    fn seed_worktree_count(projects: &[Project]) -> usize {
+        let mut highest = 0;
+        for project in projects {
+            for conversation in &project.conversations {
+                let Workdir::Worktree { branch, .. } = &conversation.workdir else {
+                    continue;
+                };
+                if let Some((_, number)) = branch.rsplit_once('-')
+                    && let Ok(number) = number.parse::<usize>()
+                {
+                    highest = highest.max(number);
+                }
+            }
+        }
+        highest
     }
 
     /// Sends the prompt's text as the next message of its conversation.
@@ -592,6 +589,8 @@ impl Workspace {
         let mut conversation = project.conversations.remove(ix);
         if conversation.messages.is_empty() {
             conversation.title = title_from(text);
+            self.store
+                .rename_conversation(conversation.db_id, &conversation.title);
             let (provider, name, thinking) = selector_info(&conversation.model);
             prompt.update(cx, |prompt, cx| {
                 prompt.set_max_height_fraction(PROMPT_MAX_HEIGHT_WITH_CONVERSATION, cx);
@@ -604,6 +603,8 @@ impl Workspace {
             role: Role::User,
             text: text.to_string().into(),
         });
+        self.store
+            .insert_message(conversation.db_id, StoredRole::User, text);
         conversation.scroll_handle.scroll_to_bottom();
 
         // The conversation's agent session starts with its first prompt and
@@ -715,7 +716,7 @@ impl Workspace {
         };
         match event {
             AgentEvent::Claude(ClaudeEvent::TurnStart) | AgentEvent::Pi(PiEvent::TurnStart) => {
-                Self::finalize_streaming(conversation);
+                Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = Some(String::new());
             }
             AgentEvent::Claude(ClaudeEvent::Delta(text)) | AgentEvent::Pi(PiEvent::Delta(text)) => {
@@ -726,18 +727,21 @@ impl Workspace {
                 conversation.scroll_handle.scroll_to_bottom();
             }
             AgentEvent::Claude(ClaudeEvent::TurnDone) | AgentEvent::Pi(PiEvent::TurnDone) => {
-                Self::finalize_streaming(conversation);
+                Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = None;
                 conversation.scroll_handle.scroll_to_bottom();
             }
             AgentEvent::Claude(ClaudeEvent::Failed(message))
             | AgentEvent::Pi(PiEvent::Failed(message)) => {
-                Self::finalize_streaming(conversation);
+                Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = None;
+                let text = format!("⚠️ {message}");
                 conversation.messages.push(Message {
                     role: Role::Assistant,
-                    text: format!("⚠️ {message}").into(),
+                    text: text.clone().into(),
                 });
+                self.store
+                    .insert_message(conversation.db_id, StoredRole::Assistant, &text);
                 conversation.scroll_handle.scroll_to_bottom();
             }
         }
@@ -745,15 +749,16 @@ impl Workspace {
     }
 
     /// Moves the text accumulated for the turn in progress into the
-    /// conversation's history.
-    fn finalize_streaming(conversation: &mut Conversation) {
-        if let Some(text) = conversation.streaming.take() {
-            if !text.trim().is_empty() {
-                conversation.messages.push(Message {
-                    role: Role::Assistant,
-                    text: text.into(),
-                });
-            }
+    /// conversation's history, persisted like every other message.
+    fn finalize_streaming(conversation: &mut Conversation, store: &Store) {
+        if let Some(text) = conversation.streaming.take()
+            && !text.trim().is_empty()
+        {
+            store.insert_message(conversation.db_id, StoredRole::Assistant, &text);
+            conversation.messages.push(Message {
+                role: Role::Assistant,
+                text: text.into(),
+            });
         }
     }
 
@@ -823,6 +828,7 @@ impl Workspace {
         {
             let project = &mut self.projects[ix];
             project.expanded = true;
+            self.store.set_project_expanded(project.db_id, true);
             if project.conversations.is_empty() {
                 self.create_conversation(ix, window, cx);
             } else {
@@ -842,10 +848,19 @@ impl Workspace {
             return;
         }
 
-        let conversation = Conversation::untitled(cx);
+        let db_id = self.store.insert_project(&path).unwrap_or(0);
+        let mut conversation = Conversation::untitled(cx);
+        conversation.db_id = self
+            .store
+            .insert_conversation(
+                db_id,
+                "New conversation",
+                &stored_agent(&conversation.model),
+            )
+            .unwrap_or(0);
         Self::watch_prompt(&conversation.prompt, window, cx);
         self.projects
-            .insert(0, Project::new(path, vec![conversation]));
+            .insert(0, Project::new(db_id, path, vec![conversation]));
         if let Some(selected) = &mut self.selected {
             selected.project += 1;
         }
@@ -860,10 +875,19 @@ impl Workspace {
     }
 
     fn create_conversation(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if project >= self.projects.len() {
+        let Some(target) = self.projects.get(project) else {
             return;
-        }
-        let conversation = Conversation::untitled(cx);
+        };
+        let project_id = target.db_id;
+        let mut conversation = Conversation::untitled(cx);
+        conversation.db_id = self
+            .store
+            .insert_conversation(
+                project_id,
+                "New conversation",
+                &stored_agent(&conversation.model),
+            )
+            .unwrap_or(0);
         Self::watch_prompt(&conversation.prompt, window, cx);
         let Some(target) = self.projects.get_mut(project) else {
             return;
@@ -909,7 +933,13 @@ impl Workspace {
         } else {
             Workdir::Project
         };
+        let stored_worktree = match &workdir {
+            Workdir::Project => None,
+            Workdir::Worktree { path, branch } => Some((path.clone(), branch.to_string())),
+        };
+        let db_id = conversation.db_id;
         self.projects[selection.project].conversations[selection.conversation].workdir = workdir;
+        self.store.set_conversation_worktree(db_id, stored_worktree);
         cx.notify();
     }
 
@@ -961,7 +991,8 @@ impl Workspace {
         self.modal_open = true;
         self.modal_rail = rail;
         self.modal_highlight = highlight;
-        self.search.update(cx, |search, cx| search.set_value(String::new(), cx));
+        self.search
+            .update(cx, |search, cx| search.set_value(String::new(), cx));
         self.modal_scroll.set_offset(point(px(0.), px(0.)));
         self.ensure_pi_models_loaded(window, cx);
         let focus = self.search.focus_handle(cx);
@@ -997,7 +1028,9 @@ impl Workspace {
             return;
         };
         let query = self.search.read(cx).value().to_string();
-        let len = self.modal_choices(conversation, self.modal_rail, &query).len();
+        let len = self
+            .modal_choices(conversation, self.modal_rail, &query)
+            .len();
         if len == 0 {
             return;
         }
@@ -1060,11 +1093,16 @@ impl Workspace {
                 provider: provider.clone(),
                 model: model.clone(),
                 // A model that cannot reason has nothing to think about.
-                thinking: if *reasoning { thinking } else { ThinkingEffort::Off },
+                thinking: if *reasoning {
+                    thinking
+                } else {
+                    ThinkingEffort::Off
+                },
             },
             (None, None) => return,
         };
-        let conversation = &mut self.projects[selection.project].conversations[selection.conversation];
+        let conversation =
+            &mut self.projects[selection.project].conversations[selection.conversation];
         conversation.agent_kind = choice.agent;
         conversation.model = model;
         let (provider, name, thinking) = selector_info(&conversation.model);
@@ -1073,6 +1111,8 @@ impl Workspace {
             // picking a model is not the last word on it.
             prompt.set_selector_info(provider, name, thinking, true, cx)
         });
+        self.store
+            .set_conversation_agent(conversation.db_id, &stored_agent(&conversation.model));
         self.close_modal(window, cx);
     }
 
@@ -1087,12 +1127,15 @@ impl Workspace {
         if !conversation.messages.is_empty() || conversation.model.thinking() == effort {
             return;
         }
-        let conversation = &mut self.projects[selection.project].conversations[selection.conversation];
+        let conversation =
+            &mut self.projects[selection.project].conversations[selection.conversation];
         conversation.model = conversation.model.with_thinking(effort);
         let (provider, name, thinking) = selector_info(&conversation.model);
         conversation.prompt.update(cx, |prompt, cx| {
             prompt.set_selector_info(provider, name, thinking, true, cx)
         });
+        self.store
+            .set_conversation_agent(conversation.db_id, &stored_agent(&conversation.model));
         cx.notify();
     }
 
@@ -1134,9 +1177,11 @@ impl Workspace {
         }];
         match &self.pi_models {
             PiModelsState::Loaded(models) => {
-                rails.extend(self.pi_providers_from(models).into_iter().map(|provider| ModalRail {
-                    label: provider,
-                    state: RailState::Ready,
+                rails.extend(self.pi_providers_from(models).into_iter().map(|provider| {
+                    ModalRail {
+                        label: provider,
+                        state: RailState::Ready,
+                    }
                 }));
             }
             PiModelsState::Failed(_) => rails.push(ModalRail {
@@ -1186,7 +1231,12 @@ impl Workspace {
     }
 
     /// The model rows the picker offers on a rail, filtered by the query.
-    fn modal_choices(&self, conversation: &Conversation, rail_ix: usize, query: &str) -> Vec<ModalChoice> {
+    fn modal_choices(
+        &self,
+        conversation: &Conversation,
+        rail_ix: usize,
+        query: &str,
+    ) -> Vec<ModalChoice> {
         let rails = self.modal_rails();
         let Some(rail) = rails.get(rail_ix) else {
             return Vec::new();
@@ -1231,7 +1281,11 @@ impl Workspace {
                     .filter(|model| model.provider.as_str() == provider.as_str())
                 {
                     let selected = match &conversation.model {
-                        AgentModel::Pi { provider: p, model: m, .. } => {
+                        AgentModel::Pi {
+                            provider: p,
+                            model: m,
+                            ..
+                        } => {
                             p.as_str() == model.provider.as_str() && m.as_str() == model.id.as_str()
                         }
                         AgentModel::Claude { .. } => false,
@@ -1276,7 +1330,9 @@ impl Workspace {
         let current = conversation.model.thinking();
         let reasoning = match &conversation.model {
             AgentModel::Claude { .. } => true,
-            AgentModel::Pi { provider, model, .. } => self.pi_reasoning(provider, model),
+            AgentModel::Pi {
+                provider, model, ..
+            } => self.pi_reasoning(provider, model),
         };
         if !reasoning {
             return vec![(ThinkingEffort::Off, true)];
@@ -1312,9 +1368,9 @@ impl Workspace {
         let notice = match rails.get(active_rail).map(|rail| rail.state) {
             Some(RailState::Loading) => Some(SharedString::from("Loading models…")),
             Some(RailState::Failed) => match &self.pi_models {
-                PiModelsState::Failed(err) => {
-                    Some(SharedString::from(format!("Couldn't load pi's models: {err}")))
-                }
+                PiModelsState::Failed(err) => Some(SharedString::from(format!(
+                    "Couldn't load pi's models: {err}"
+                ))),
                 _ => Some(SharedString::from("Couldn't load pi's models.")),
             },
             _ => None,
@@ -1353,9 +1409,7 @@ impl Workspace {
                 if this.modal_open && this.modal_rail == 0 {
                     let rail = this
                         .selected_conversation()
-                        .map(|conversation| {
-                            this.modal_rail_for(conversation, &this.modal_rails())
-                        })
+                        .map(|conversation| this.modal_rail_for(conversation, &this.modal_rails()))
                         .unwrap_or(0);
                     if rail != 0 {
                         this.modal_rail = rail;
@@ -1371,6 +1425,8 @@ impl Workspace {
     fn toggle_project(&mut self, project: usize, cx: &mut Context<Self>) {
         if let Some(project) = self.projects.get_mut(project) {
             project.expanded = !project.expanded;
+            self.store
+                .set_project_expanded(project.db_id, project.expanded);
             cx.notify();
         }
     }
