@@ -5,7 +5,10 @@ edition = "2024"
 
 [dependencies]
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+# `font-kit` and `runtime_shaders` only affect macOS. `wayland` and `x11` enable the Linux
+# windowing backends (without them gpui_platform_linux compiles to stubs with no display
+# support); they are no-ops on macOS, where gpui_platform_linux is not in the dependency graph.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 unicode-segmentation = "1.14.0"
 # Claude Code sessions for conversations (github.com/meawoppl/rust-code-agent-sdks)
 claude-codes = { version = "2", default-features = false, features = ["types", "async-client"] }
