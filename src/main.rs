@@ -1,4 +1,5 @@
 mod claude;
+mod markdown;
 mod pi;
 mod scrollbar;
 mod store;
