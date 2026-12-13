@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use claude_codes::{ClaudeModel, EffortLevel};
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, ScrollHandle,
-    SharedString, Window, div, point, prelude::*, px, rgb,
+    AnyElement, App, Context, DefiniteLength, Entity, FocusHandle, Focusable, PathPromptOptions,
+    ScrollHandle, SharedString, Window, div, point, prelude::*, px, rgb,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -21,6 +21,7 @@ use crate::text_area::{
     ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
     ThinkingEffort, ToggleSelector, model_modal,
 };
+use crate::updater::{self, ReleaseInfo, UpdateEvent, UpdateState};
 
 const CONTENT_MAX_WIDTH: f32 = 720.;
 const SCROLLBAR_WIDTH: f32 = 12.;
@@ -450,6 +451,11 @@ pub struct Workspace {
     worktree_count: usize,
     /// pi's model catalog, filled lazily when a conversation picks pi.
     pi_models: PiModelsState,
+    /// What the sidebar footer's update control is doing or showing.
+    update: UpdateState,
+    /// Whether this build can update itself at all; a `cargo run` build
+    /// outside any app bundle hides the footer.
+    can_update: bool,
     /// Whether the model picker modal is open.
     modal_open: bool,
     /// The provider rail the modal shows.
@@ -479,6 +485,8 @@ impl Workspace {
             selected,
             worktree_count,
             pi_models: PiModelsState::NotLoaded,
+            update: UpdateState::Idle,
+            can_update: updater::install_target().is_some(),
             modal_open: false,
             modal_rail: 0,
             modal_highlight: 0,
@@ -821,6 +829,91 @@ impl Workspace {
     pub fn prompt_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         self.selected_conversation()
             .map(|conversation| conversation.prompt.focus_handle(cx))
+    }
+
+    /// Asks GitHub for a release newer than this build. The blocking HTTP
+    /// call runs on a dedicated thread — the main thread must never wait on
+    /// the network — and reports back over a channel, the same shape the
+    /// agent sessions use: this task awaits the channel with `recv().await`,
+    /// which yields at await points instead of blocking.
+    fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A check already running — or an install in flight — owns the
+        // footer; further clicks are ignored until it settles.
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let _ = events_tx.send(UpdateEvent::Checked(updater::check_latest()));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(UpdateEvent::Checked(result)) = events_rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.update = match result {
+                        Ok(None) => UpdateState::UpToDate,
+                        Ok(Some(release)) => UpdateState::Available { release },
+                        Err(message) => UpdateState::Failed {
+                            message,
+                            release: None,
+                        },
+                    };
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Downloads and installs the pending release, then restarts the app
+    /// onto it. Like the check, the blocking work runs on a dedicated
+    /// thread; download progress and any failure stream back over the
+    /// channel. A successful install replaces the process before the
+    /// channel's last event can even be delivered.
+    fn install_update(
+        &mut self,
+        release: ReleaseInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.update, UpdateState::Downloading { .. }) {
+            return;
+        }
+        self.update = UpdateState::Downloading {
+            release: release.clone(),
+            percent: None,
+        };
+        cx.notify();
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let for_thread = release.clone();
+        std::thread::spawn(move || updater::install(&for_thread, events_tx));
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events_rx.recv().await {
+                let _ = this.update(cx, |this, cx| match event {
+                    UpdateEvent::Progress(percent) => {
+                        if let UpdateState::Downloading { percent: shown, .. } = &mut this.update {
+                            *shown = Some(percent);
+                        }
+                        cx.notify();
+                    }
+                    UpdateEvent::Done(message) => {
+                        this.update = UpdateState::Failed {
+                            message,
+                            release: Some(release.clone()),
+                        };
+                        cx.notify();
+                    }
+                    UpdateEvent::Checked(_) => {}
+                });
+            }
+        })
+        .detach();
     }
 
     /// Asks for a folder and opens it as a project.
@@ -1612,7 +1705,7 @@ impl Workspace {
                     .map(|(ix, project)| self.render_project(ix, project, cx)),
             );
 
-        div()
+        let mut sidebar = div()
             .flex()
             .flex_col()
             .flex_none()
@@ -1631,7 +1724,138 @@ impl Workspace {
                     .text_color(rgb(0x6c7086))
                     .child("PROJECTS"),
             )
-            .child(project_list)
+            .child(project_list);
+        // The update footer pins to the bottom of the sidebar, below the
+        // project list, and only exists for builds that can update.
+        if let Some(footer) = self.render_update_footer(cx) {
+            sidebar = sidebar.child(footer);
+        }
+        sidebar
+    }
+
+    /// The sidebar footer driving the update mechanism: a *check for
+    /// updates* control, the outcome of the last check, and an *update*
+    /// button once a newer release is known. `None` — no footer at all —
+    /// when this build cannot update itself, such as a `cargo run` build
+    /// outside any app bundle.
+    fn render_update_footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.can_update {
+            return None;
+        }
+        let content = match &self.update {
+            // Idle and up-to-date both re-run the check: the footer stays a
+            // control, not a one-shot report.
+            UpdateState::Idle | UpdateState::UpToDate => div()
+                .id("check-updates")
+                .px_3()
+                .py_1p5()
+                .text_xs()
+                .text_color(rgb(0x6c7086))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(0xa6adc8)))
+                .child(match &self.update {
+                    UpdateState::UpToDate => {
+                        format!("Up to date · v{}", updater::current_version())
+                    }
+                    _ => "Check for updates".to_string(),
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.check_for_updates(window, cx)))
+                .into_any_element(),
+            UpdateState::Checking => div()
+                .px_3()
+                .py_1p5()
+                .text_xs()
+                .text_color(rgb(0x6c7086))
+                .child("Checking…")
+                .into_any_element(),
+            UpdateState::Available { release } => {
+                // Owned by the closure below, which must be `'static`.
+                let release = release.clone();
+                div()
+                    .id("install-update")
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x89b4fa))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(0xb4befe)))
+                    .child(format!("Update to v{} ↓", release.version))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.install_update(release.clone(), window, cx)
+                    }))
+                    .into_any_element()
+            }
+            UpdateState::Downloading { release, percent } => {
+                let percent = percent.unwrap_or(0);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(rgb(0x6c7086))
+                    .child(format!("Downloading v{}… {}%", release.version, percent))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(rgb(0x313244))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(DefiniteLength::Fraction(percent as f32 / 100.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x89b4fa)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Failed { message, release } => {
+                // Owned by the closure below, which must be `'static`.
+                let release = release.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(0xf38ba8))
+                            .child(format!("Update failed: {message}")),
+                    )
+                    .child(
+                        div()
+                            .id("retry-update")
+                            .cursor_pointer()
+                            .text_color(rgb(0x89b4fa))
+                            .hover(|style| style.text_color(rgb(0xb4befe)))
+                            .child("Try again")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // A failed install retries straight into the
+                                // download; a failed check checks again.
+                                match release.clone() {
+                                    Some(release) => this.install_update(release, window, cx),
+                                    None => this.check_for_updates(window, cx),
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            }
+        };
+        Some(
+            div()
+                .flex_none()
+                .border_t_1()
+                .border_color(rgb(0x313244))
+                .pt_3()
+                .child(content)
+                .into_any_element(),
+        )
     }
 
     fn render_message(message: &Message) -> AnyElement {
