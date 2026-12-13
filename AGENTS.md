@@ -1,0 +1,59 @@
+# AGENTS.md
+
+This file provides guidance to coding agents working with code in this repository.
+
+## What this is
+
+MultiCoder is a native macOS desktop app (Rust, edition 2024) built on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), Zed's GPU UI framework. It shows projects and their conversations; each conversation drives a coding agent, either Claude Code (via the `claude-codes` crate) or pi (via the `pi-codes` crate), in the project folder or a worktree of it.
+
+## Commands
+
+```sh
+cargo run                                   # build and launch the app
+cargo build
+cargo clippy
+cargo fmt
+cargo test                                  # unit tests (live tests are #[ignore]d)
+cargo test --features test-support          # also runs the GPUI-harness editing tests in text_area.rs (macOS only)
+cargo test -- --ignored                     # live smoke tests against the real `claude` / `pi` CLIs
+cargo test --features test-support <name>   # run a single test by name filter
+```
+
+- The live tests (`session_answers_a_prompt` in `src/claude.rs` and `src/pi.rs`) need `claude` on PATH and signed in, or `pi` on PATH (Node 22+) with a working provider. The pi test expects the `omlx` provider's server to be running.
+- `test-support` is off by default because `gpui/test-support` pulls in criterion, proptest and plotters.
+- `gpui_platform` uses `runtime_shaders` (so the Xcode Metal toolchain isn't needed) and `font-kit`. Dependencies are built at `opt-level = 2` even in dev builds, because unoptimized GPUI renders too slowly.
+
+## MCP servers
+
+`.pi/mcp.json` is the project's MCP config. pi reads it when it runs in this repo. It defines one server:
+
+- **`gpui`**: `https://gitmcp.io/zed-industries/gpui`, a remote HTTP server with no auth that exposes the `zed-industries/gpui` repository. GPUI has little documentation, so use it before guessing at APIs (elements, `Context`/`Window`, actions and key contexts, `EntityInputHandler`, test harness). Its tools:
+  - `fetch_gpui_documentation`: fetches the repo's main documentation. Call it first for general questions.
+  - `search_gpui_documentation`: semantic search over that documentation.
+  - `search_gpui_code`: code search in the repo, paginated at 30 results per page. Best for finding real usage of an API.
+  - `fetch_generic_url_content`: fetches an absolute URL referenced by the docs.
+
+The app depends on the crates.io release `gpui = "0.3.0"`, so treat the repo's `main` branch as a guide and check signatures against the version in `Cargo.lock`, for example in `~/.cargo/registry/src/*/gpui-0.3.0`.
+
+## Architecture
+
+There is a single window, and its root view is `Workspace` (`src/workspace.rs`). `main.rs` only registers key bindings and opens that window.
+
+**Agent backends (`src/claude.rs`, `src/pi.rs`)** follow the same pattern:
+- `ClaudeSession::start` / `PiSession::start` spawns a task on a lazily created **multi-thread tokio runtime with 1 worker**. It must not be current-thread, because nothing ever calls `block_on` in production. The task owns the CLI client. The UI must never run CLI or tokio work on the GPUI main thread.
+- The UI talks to the task over two unbounded `mpsc` channels: prompts go in through `session.send()`, and events (`TurnStart`, `Delta(text)`, `TurnDone`, `Failed(msg)`) come out. Prompts sent during a running turn queue up and are answered in order.
+- The CLI process starts lazily on the first prompt and is reused across turns, so history carries over. If it dies, the next prompt starts a fresh session. Dropping the session's sender (when the conversation is dropped) ends the task and the process.
+- Each backend numbers its sessions with its own `AtomicUsize`, so session IDs are only unique within one backend. Events are therefore matched to a conversation by backend kind **and** id.
+- `pi::list_models()` runs a short-lived `pi --mode rpc` session to fetch the model catalog for the picker. pi models are never hardcoded.
+
+**Workspace (`src/workspace.rs`)** puts the two backends behind enums: `Backend` (session handle), `AgentStream` (receiver), `AgentEvent` and `AgentModel`. `watch_agent` spawns a GPUI task (`cx.spawn_in`) that awaits the stream and passes each event to `apply_agent_event`, which adds it to the conversation's messages and `streaming` buffer. A `Conversation` holds its own `TextArea` prompt entity, so each one keeps its own draft, cursor and selection. Its agent and model are chosen before the first prompt.
+
+Projects and conversations are **mocked** (`mock_projects`) and not saved anywhere yet. Worktrees are mocked too: `set_worktree` only computes a path under `~/.multicoder/worktrees/<project>/<branch>` and does not run `git worktree`.
+
+**Text input (`src/text_area.rs`)** is a custom GPUI text editor built from scratch: an `EntityInputHandler` implementation, a custom `Element` for shaping, soft wrapping and painting, and grapheme-aware cursoring with `unicode-segmentation`. It converts between UTF-8 and UTF-16 offsets for the platform IME. The file also contains the model-picker modal (`model_modal`, which has provider rail, model and thinking columns and is rendered in a `Context<Workspace>`) and that modal's `SearchField` input. Key bindings depend on three key contexts, all set in `bind_keys`: `TextArea`, `ModelModal` and `SearchField`. Enter, Up, Down and Escape are deliberately left unbound in `SearchField` so that `ModelModal` handles them.
+
+**`src/scrollbar.rs`** is a custom scrollbar `Element` with smooth scrolling, used by both the conversation view and the text areas.
+
+## Conventions
+
+- Doc comments explain *why* (threading constraints, design trade-offs) and are thorough. Keep that style when editing.
