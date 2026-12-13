@@ -509,6 +509,12 @@ fn render_block(block: &Block) -> AnyElement {
                     // which is what enables scrolling; identical code blocks
                     // share one scroll position, which is fine.
                     .id(ElementId::from(hash_code(code)))
+                    // Flex, not block: a block container stretches its child
+                    // to the viewport, so long lines would wrap in place and
+                    // the scroll range would stay zero. As a flex item that
+                    // never shrinks, the nowrap text sizes to its content and
+                    // overflows into the scroll viewport instead.
+                    .flex()
                     .font_family(MONO)
                     .text_size(px(12.5))
                     .text_color(rgb(CODE_TEXT))
@@ -517,7 +523,12 @@ fn render_block(block: &Block) -> AnyElement {
                     .p_3()
                     .w_full()
                     .overflow_x_scroll()
-                    .child(SharedString::from(code.clone())),
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(SharedString::from(code.clone())),
+                    ),
             );
             block.into_any_element()
         }
@@ -1030,5 +1041,72 @@ print(1)
         for sample in adversarial {
             let _ = render_markdown(sample);
         }
+    }
+}
+
+/// The code block's horizontal scrolling depends on GPUI's flex layout, so
+/// pin the contract it rests on: a block container stretches its text child
+/// to the viewport — even with `whitespace_nowrap` the child never exceeds
+/// the container and the scroll range stays zero — while a flex container
+/// with a `flex_none` nowrap child sizes to its content and overflows into
+/// the scroll viewport. If a future GPUI makes block containers scroll their
+/// overflow, the first assertion flips and the code block can drop the flex
+/// workaround.
+#[cfg(all(test, feature = "test-support", target_os = "macos"))]
+mod scroll_tests {
+    use gpui::{
+        Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+        StatefulInteractiveElement, Styled, TestAppContext, Window, div, px,
+    };
+
+    /// A 300px scroll strip holding one long line of text, laid out either
+    /// as a block child or as a `flex_none` child of a flex container.
+    struct Strip {
+        handle: ScrollHandle,
+        flex: bool,
+        nowrap: bool,
+    }
+
+    impl Render for Strip {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let mut outer = div()
+                .id("strip")
+                .w(px(300.))
+                .overflow_x_scroll()
+                .track_scroll(&self.handle);
+            if self.flex {
+                outer = outer.flex();
+            }
+            let mut text = div().child("x".repeat(200));
+            if self.nowrap {
+                text = text.whitespace_nowrap();
+            }
+            if self.flex {
+                text = text.flex_none();
+            }
+            outer.child(text)
+        }
+    }
+
+    fn scroll_max(cx: &mut TestAppContext, flex: bool, nowrap: bool) -> gpui::Pixels {
+        let handle = ScrollHandle::new();
+        let h = handle.clone();
+        let (_view, v) = cx.add_window_view(move |_, _| Strip {
+            handle: h,
+            flex,
+            nowrap,
+        });
+        v.run_until_parked();
+        handle.max_offset().x
+    }
+
+    #[gpui::test]
+    fn nowrap_text_in_a_block_container_does_not_scroll(cx: &mut TestAppContext) {
+        assert_eq!(scroll_max(cx, false, true), px(0.));
+    }
+
+    #[gpui::test]
+    fn a_flex_none_nowrap_child_overflows_the_scroll_viewport(cx: &mut TestAppContext) {
+        assert!(scroll_max(cx, true, true) > px(0.));
     }
 }
