@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/zikasak/multicoder/compare/v0.1.0...v0.1.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* import login shell PATH when launched from the GUI ([b4d94b3](https://github.com/zikasak/multicoder/commit/b4d94b3ab802717b9f7f068bb01ee4f87647fbc0))
+* import login shell PATH when launched from the GUI ([945db22](https://github.com/zikasak/multicoder/commit/945db22ced5236f944cc6718b116ec3204f4f009))
+
 ## 0.1.0 (2026-12-13)
 
 
