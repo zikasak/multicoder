@@ -57,3 +57,4 @@ There is a single window, and its root view is `Workspace` (`src/workspace.rs`).
 ## Conventions
 
 - Doc comments explain *why* (threading constraints, design trade-offs) and are thorough. Keep that style when editing.
+- Commit messages and pull request titles follow Conventional Commits: `type(optional scope): description`. Use `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `chore`, `build` or `ci`; write the description in lowercase imperative mood with no trailing period (`feat(store): resume CLI sessions by id`, not `Added session resume`). A breaking change marks the type with `!` and adds a `BREAKING CHANGE:` footer. Pull requests here squash into one commit whose subject is the PR title, so the title has to read as a complete change on its own; the body carries the details. Scope is the area touched when one is obvious (`store`, `pi`, `claude`, `text-area`, `workspace`, `ci`), omitted otherwise.
