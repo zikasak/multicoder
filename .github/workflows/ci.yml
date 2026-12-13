@@ -1,0 +1,210 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Superseded PR runs are cancelled; branch and tag runs run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Mirrors the gpui repository's own linux-deps action, plus the extra
+      # system libraries this app pulls in: libsqlite3-dev for rusqlite (the
+      # `bundled` feature is off, so libsqlite3-sys links the system SQLite)
+      # and libfreetype-dev for zed-font-kit's freetype-sys.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libsqlite3-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # A build can succeed while leaving unresolvable shared libraries; this
+      # catches missing system packages before they reach a user.
+      - name: Verify shared library links
+        run: |
+          file target/release/multicoder
+          if ldd target/release/multicoder | grep -q "not found"; then
+            echo "Unresolved shared libraries:"
+            ldd target/release/multicoder | grep "not found"
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "multicoder") | .version')"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p "dist/multicoder-linux-x86_64"
+          cp target/release/multicoder README.md "dist/multicoder-linux-x86_64/"
+          tar -czf "dist/multicoder-${version}-linux-x86_64.tar.gz" \
+            -C dist "multicoder-linux-x86_64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multicoder-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # gpui_platform is built with `runtime_shaders`, so the Xcode Metal
+      # toolchain is not needed; the stock runner toolchain is enough.
+      - name: Build
+        run: cargo build --release --locked
+
+      # Best effort: if librsvg or iconutil fails, the app simply ships with
+      # the generic icon instead of failing the build.
+      - name: Generate app icon from assets/icon.svg
+        run: |
+          if ! brew install librsvg; then
+            echo "::warning::could not install librsvg; skipping app icon"
+            exit 0
+          fi
+          set -euo pipefail
+          workdir="$(mktemp -d)"
+          renders="$workdir/renders"
+          iconset="$workdir/AppIcon.iconset"
+          # iconutil does not create missing parent directories for -o, and
+          # dist/ is not created until the bundling step below; create it here.
+          # Renders go outside the iconset so it holds only the ten icon files.
+          mkdir -p "$renders" "$iconset" dist
+          for size in 16 32 64 128 256 512 1024; do
+            rsvg-convert -w "$size" -h "$size" assets/icon.svg \
+              > "$renders/render_$size.png"
+          done
+          cp "$renders/render_16.png"   "$iconset/icon_16x16.png"
+          cp "$renders/render_32.png"   "$iconset/icon_16x16@2x.png"
+          cp "$renders/render_32.png"   "$iconset/icon_32x32.png"
+          cp "$renders/render_64.png"   "$iconset/icon_32x32@2x.png"
+          cp "$renders/render_128.png"  "$iconset/icon_128x128.png"
+          cp "$renders/render_256.png"  "$iconset/icon_128x128@2x.png"
+          cp "$renders/render_256.png"  "$iconset/icon_256x256.png"
+          cp "$renders/render_512.png"  "$iconset/icon_256x256@2x.png"
+          cp "$renders/render_512.png"  "$iconset/icon_512x512.png"
+          cp "$renders/render_1024.png" "$iconset/icon_512x512@2x.png"
+          iconutil -c icns "$iconset" -o dist/AppIcon.icns
+
+      - name: Bundle, ad-hoc sign, and verify
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "multicoder") | .version')"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          app="dist/MultiCoder.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/multicoder "$app/Contents/MacOS/multicoder"
+          cp macos/Info.plist "$app/Contents/Info.plist"
+          if [ -f dist/AppIcon.icns ]; then
+            cp dist/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" \
+              "$app/Contents/Info.plist"
+          fi
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleShortVersionString $version" \
+            -c "Set :CFBundleVersion ${{ github.run_number }}" \
+            "$app/Contents/Info.plist"
+          # Ad-hoc signature: lets the app run on this and other Apple Silicon
+          # Macs without a Developer ID, but Gatekeeper will not trust it for
+          # downloaded apps (users must clear the quarantine attribute).
+          codesign --force --sign - --verbose=2 "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          otool -L "$app/Contents/MacOS/multicoder" | head -n 20
+          # ditto preserves the signature and resource forks inside the zip.
+          ditto -c -k --keepParent "$app" \
+            "dist/MultiCoder-${version}-macos-arm64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multicoder-macos-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: multicoder-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum multicoder-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          body: |
+            ## Install notes
+
+            - **macOS (arm64)**: this build is **ad-hoc signed** (`codesign -s -`),
+              not Developer ID signed or notarized. After downloading, clear the
+              quarantine attribute (or right-click → Open the first time):
+
+              ```sh
+              xattr -dr com.apple.quarantine /Applications/MultiCoder.app
+              ```
+
+            - **Linux (x86_64)**: extract the tarball and run `./multicoder`.
+              Requires a Wayland or X11 session and a Vulkan-capable GPU driver
+              (or `mesa-vulkan-drivers` for software rendering via lavapipe).
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
