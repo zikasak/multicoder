@@ -53,7 +53,7 @@ pub fn list_models() -> mpsc::UnboundedReceiver<Result<Vec<PiModel>, String>> {
 
 /// Asks the pi CLI for its model catalog on a transient RPC session.
 async fn fetch_models() -> Result<Vec<PiModel>, String> {
-    let workdir = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let workdir = probe_dir();
     let builder = PiCliBuilder::new()
         .no_session(true)
         .working_directory(workdir.as_path());
@@ -95,6 +95,29 @@ async fn fetch_models() -> Result<Vec<PiModel>, String> {
         .unwrap_or_default();
     let _ = client.shutdown().await;
     Ok(models)
+}
+
+/// The working directory for the catalog probe: an empty folder the app
+/// owns, `~/.multicoder/pi-probe`.
+///
+/// pi scans its working directory at startup for project resources
+/// (context files, `.pi/` config, skills). Running the probe in `~` made that
+/// scan walk into `~/Music`, `~/Documents`, `~/Downloads` and the other
+/// privacy-protected folders, and macOS attributes a child's file access to
+/// the app that spawned it, so opening the model picker raised a burst of
+/// TCC prompts naming MultiCoder. The catalog comes from pi's global config
+/// and providers, not the working directory, so an empty folder lists the
+/// same models. Falls back to the system temp dir if the folder can't be
+/// created.
+fn probe_dir() -> PathBuf {
+    let dir = std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".multicoder")
+        .join("pi-probe");
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => dir,
+        Err(_) => std::env::temp_dir(),
+    }
 }
 
 /// What a conversation's pi session streams back to the UI.
