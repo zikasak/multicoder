@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/zikasak/multicoder/compare/v0.1.1...v0.2.0) (2026-12-13)
+
+
+### Features
+
+* add per-conversation allow edits switch ([ab04a6e](https://github.com/zikasak/multicoder/commit/ab04a6ecfc2fd421fb791dc0c0bb5932350cf0e2))
+* add per-conversation allow edits switch ([c0c9af6](https://github.com/zikasak/multicoder/commit/c0c9af62f45b6e4ea367d9f1d5db0159e3335cd8))
+
 ## [0.1.1](https://github.com/zikasak/multicoder/compare/v0.1.0...v0.1.1) (2026-12-13)
 
 
