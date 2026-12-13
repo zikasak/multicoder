@@ -10,6 +10,7 @@ use gpui::{
     SharedString, Window, div, point, prelude::*, px, rgb,
 };
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::claude::{ClaudeEvent, ClaudeSession};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
@@ -240,6 +241,11 @@ struct Conversation {
     agent_kind: AgentKind,
     /// The model that agent runs when the conversation starts.
     model: AgentModel,
+    /// The id of the CLI session this conversation's agent runs under. The
+    /// CLIs persist their sessions on disk under these ids, so a start after
+    /// a restart resumes the agent's own history instead of beginning over.
+    /// `None` until the conversation's first prompt.
+    agent_session_id: Option<String>,
     /// The conversation's agent session, started with its first prompt.
     agent: Option<Backend>,
     /// Assistant text accumulating for the turn in progress.
@@ -284,6 +290,7 @@ impl Conversation {
             messages,
             agent_kind,
             model,
+            agent_session_id: None,
             agent: None,
             streaming: None,
             scroll_handle: ScrollHandle::new(),
@@ -524,6 +531,7 @@ impl Workspace {
                         let mut conversation =
                             Conversation::new(stored.title.clone(), messages, model, cx);
                         conversation.db_id = stored.id;
+                        conversation.agent_session_id = stored.agent_session_id.clone();
                         if let Some((path, branch)) = &stored.worktree {
                             conversation = conversation.in_worktree(path.clone(), branch.clone());
                         }
@@ -613,6 +621,19 @@ impl Workspace {
         let mut stream = None;
         if backend.is_none() {
             let path = conversation.path(project).to_path_buf();
+            // The CLI keeps its own transcript of every session under an
+            // id, so a conversation continues where it left off after a
+            // restart: a stored id resumes that session, and a fresh
+            // conversation gets a new id recorded for its later restarts.
+            let (session_id, resume) = conversation
+                .agent_session_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok().map(|id| (id, true)))
+                .unwrap_or_else(|| (Uuid::new_v4(), false));
+            let session_id_text = session_id.to_string();
+            conversation.agent_session_id = Some(session_id_text.clone());
+            self.store
+                .set_conversation_agent_session(conversation.db_id, &session_id_text);
             let (started, rx) = match conversation.agent_kind {
                 AgentKind::Claude => {
                     let model = match &conversation.model {
@@ -623,6 +644,8 @@ impl Workspace {
                         &path,
                         model,
                         claude_effort(conversation.model.thinking()),
+                        session_id,
+                        resume,
                     );
                     (Backend::Claude(session), AgentStream::Claude(rx))
                 }
@@ -640,6 +663,7 @@ impl Workspace {
                         provider.as_ref().map(SharedString::as_str),
                         model.as_ref().map(SharedString::as_str),
                         pi_thinking_level(thinking),
+                        &session_id_text,
                     );
                     (Backend::Pi(session), AgentStream::Pi(rx))
                 }

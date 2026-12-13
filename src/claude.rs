@@ -9,6 +9,12 @@
 //! [`AsyncClient`] and pushes [`ClaudeEvent`]s through an unbounded channel;
 //! the UI task awaits them with `recv().await`, which yields at await points
 //! instead of blocking the main thread.
+//!
+//! Every session runs under an id the conversation stores, and the CLI
+//! persists the session's transcript on disk under that id. A start after an
+//! app restart — or after the process died mid-conversation — resumes the
+//! id instead of beginning over, so the agent picks up with the history it
+//! already has.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -47,17 +53,27 @@ impl ClaudeSession {
     /// and effort level; `None` leaves the CLI's default in place. The CLI
     /// process spawns lazily, on the first prompt. Returns the handle
     /// plus the event stream for the UI to listen on.
+    ///
+    /// `session_id` is the CLI session the conversation runs under: with
+    /// `resume`, the CLI restores the transcript it persisted for that id —
+    /// what a conversation does when it continues after a restart — and
+    /// without it the id starts a fresh session, pinned so later starts can
+    /// resume it.
     pub fn start(
         workdir: &Path,
         model: ClaudeModel,
         effort: Option<EffortLevel>,
+        session_id: Uuid,
+        resume: bool,
     ) -> (Self, mpsc::UnboundedReceiver<ClaudeEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let workdir = workdir.to_path_buf();
-        runtime().spawn(run_session(workdir, model, effort, prompts_rx, events_tx));
+        runtime().spawn(run_session(
+            workdir, model, effort, session_id, resume, prompts_rx, events_tx,
+        ));
         (
             Self {
                 id,
@@ -96,12 +112,20 @@ async fn run_session(
     workdir: PathBuf,
     model: ClaudeModel,
     effort: Option<EffortLevel>,
+    session_id: Uuid,
+    resume: bool,
     mut prompts: mpsc::UnboundedReceiver<String>,
     events: mpsc::UnboundedSender<ClaudeEvent>,
 ) {
     let mut session: Option<(AsyncClient, Uuid)> = None;
+    // The session the next start should run: the caller's choice for the
+    // first start, and — once one has succeeded — the same id resuming, so
+    // a crash restarts on the conversation's own persisted history instead
+    // of a blank one. `None` after a failed start, so the next prompt
+    // begins a fresh session rather than retrying a broken one.
+    let mut next_start = Some((session_id, resume));
     while let Some(prompt) = prompts.recv().await {
-        // Reuse the CLI when it is still alive; otherwise start a fresh
+        // Reuse the CLI when it is still alive; otherwise (re)start a
         // session, so a crash or a failed start doesn't silence the
         // conversation.
         let mut restart = true;
@@ -109,9 +133,14 @@ async fn run_session(
             restart = !client.is_alive();
         }
         let (mut client, session_uuid) = if restart {
-            match start_client(&workdir, &model, effort.as_ref()).await {
-                Ok(session) => session,
+            let (session_id, resume) = next_start.unwrap_or_else(|| (Uuid::new_v4(), false));
+            match start_client(&workdir, &model, effort.as_ref(), session_id, resume).await {
+                Ok(session) => {
+                    next_start = Some((session_id, true));
+                    session
+                }
                 Err(err) => {
+                    next_start = None;
                     let _ = events.send(ClaudeEvent::Failed(err));
                     continue;
                 }
@@ -132,12 +161,16 @@ async fn run_session(
     }
 }
 
-/// Spawns the CLI in `workdir` on `model` and pairs it with the session id
-/// its turns are stamped with.
+/// Spawns the CLI in `workdir` under `session_id`: resuming restores the
+/// transcript the CLI persisted for that id, and a fresh start pins the id
+/// so the session persists under it for later resumes. Returns the client
+/// paired with the session id its turns are stamped with.
 async fn start_client(
     workdir: &Path,
     model: &ClaudeModel,
     effort: Option<&EffortLevel>,
+    session_id: Uuid,
+    resume: bool,
 ) -> Result<(AsyncClient, Uuid), String> {
     if !workdir.exists() {
         return Err(format!(
@@ -145,16 +178,20 @@ async fn start_client(
             workdir.display()
         ));
     }
-    let session_uuid = Uuid::new_v4();
     let mut builder = ClaudeCliBuilder::new()
         .working_directory(workdir)
         .include_partial_messages(true)
         .model(model.cli_arg());
+    if resume {
+        builder = builder.resume(Some(session_id.to_string()));
+    } else {
+        builder = builder.session_id(session_id);
+    }
     if let Some(level) = effort {
         builder = builder.effort(level.clone());
     }
     match AsyncClient::from_builder(builder).await {
-        Ok(client) => Ok((client, session_uuid)),
+        Ok(client) => Ok((client, session_id)),
         Err(err) => Err(format!("Claude couldn't start: {err}")),
     }
 }
@@ -218,19 +255,15 @@ async fn run_turn(
 mod tests {
     use super::*;
 
-    /// Live smoke test: drives one real turn against the installed Claude
-    /// CLI (needs `claude` on PATH and a signed-in account). Run with:
-    ///   cargo test -- --ignored
-    #[test]
-    #[ignore]
-    fn session_answers_a_prompt() {
-        let dir =
-            std::env::temp_dir().join(format!("multicoder-claude-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (session, mut events) = ClaudeSession::start(&dir, ClaudeModel::Sonnet, None);
-        session.send("Reply with exactly one word: pong");
-
-        let (text, done) = runtime().block_on(async {
+    /// Drives one prompt to its end on the session runtime and returns the
+    /// streamed text. Panics when the turn fails or never completes.
+    fn answer_one_turn(
+        session: &ClaudeSession,
+        events: &mut mpsc::UnboundedReceiver<ClaudeEvent>,
+        prompt: &str,
+    ) -> String {
+        session.send(prompt);
+        runtime().block_on(async {
             let mut text = String::new();
             let mut done = false;
             while let Some(event) = events.recv().await {
@@ -244,16 +277,75 @@ mod tests {
                     ClaudeEvent::TurnStart => {}
                 }
             }
-            (text, done)
-        });
+            assert!(done, "the turn never completed");
+            text
+        })
+    }
+
+    /// Live smoke test: drives one real turn against the installed Claude
+    /// CLI (needs `claude` on PATH and a signed-in account). Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn session_answers_a_prompt() {
+        let dir =
+            std::env::temp_dir().join(format!("multicoder-claude-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (session, mut events) =
+            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, Uuid::new_v4(), false);
+        let text = answer_one_turn(&session, &mut events, "Reply with exactly one word: pong");
         // Dropping the session closes the prompt channel; the task takes the
         // CLI down with it.
         drop(session);
 
-        assert!(done, "the turn never completed");
         assert!(
             text.to_lowercase().contains("pong"),
             "no pong in the reply: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live smoke test: a conversation continues after an app restart —
+    /// restarting the session under the same id resumes the transcript the
+    /// CLI persisted for it, so the agent remembers turns from before the
+    /// restart. Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn session_resumes_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-claude-resume-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_id = Uuid::new_v4();
+
+        // The "first app run": teach the session a word.
+        let (session, mut events) =
+            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, false);
+        let first = answer_one_turn(
+            &session,
+            &mut events,
+            "Remember this secret word: durian. Reply with exactly: OK",
+        );
+        assert!(first.to_lowercase().contains("ok"), "first turn: {first:?}");
+        // Dropping the session takes the CLI down, like an app restart.
+        drop(session);
+
+        // The "second app run": resume the same id and ask for recall —
+        // only the CLI's persisted history can answer this.
+        let (session, mut events) =
+            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, true);
+        let resumed = answer_one_turn(
+            &session,
+            &mut events,
+            "What was the secret word I told you earlier? Reply with just that word.",
+        );
+        drop(session);
+
+        assert!(
+            resumed.to_lowercase().contains("durian"),
+            "the resumed session forgot the word: {resumed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

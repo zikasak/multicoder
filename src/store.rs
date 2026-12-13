@@ -35,7 +35,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -71,6 +71,13 @@ CREATE TABLE messages (
 );
 
 CREATE INDEX messages_conversation ON messages(conversation_id);
+";
+
+/// Schema version 2: the CLI session id a conversation's agent runs under.
+/// Both CLIs persist every session under an id, so storing it lets a later
+/// start resume the agent's own transcript instead of beginning over.
+const SCHEMA_V2: &str = "
+ALTER TABLE conversations ADD COLUMN agent_session_id TEXT;
 ";
 
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
@@ -139,6 +146,10 @@ pub struct StoredConversation {
     pub id: i64,
     pub title: String,
     pub agent: StoredAgent,
+    /// The id of the CLI session this conversation's agent runs under, once
+    /// it has started. `None` until the first prompt, or when the store is
+    /// disabled.
+    pub agent_session_id: Option<String>,
     /// Where the agent works: the worktree checkout (path, branch), or
     /// `None` for the project folder itself.
     pub worktree: Option<(PathBuf, String)>,
@@ -260,7 +271,7 @@ impl Store {
         let mut conversation_rows = conn
             .prepare(
                 "SELECT id, project_id, title, agent_kind, claude_model, pi_provider, \
-                 pi_model, thinking, worktree_path, worktree_branch \
+                 pi_model, thinking, worktree_path, worktree_branch, agent_session_id \
                  FROM conversations WHERE project_id = ?1 \
                  ORDER BY updated_at DESC, id DESC",
             )
@@ -298,6 +309,7 @@ impl Store {
                         id: row.get("id")?,
                         title: row.get("title")?,
                         agent,
+                        agent_session_id: row.get("agent_session_id")?,
                         worktree,
                         messages: Vec::new(),
                     })
@@ -488,6 +500,22 @@ impl Store {
         }
     }
 
+    /// Remembers the id of the CLI session a conversation's agent runs
+    /// under, so a start after a restart can resume that session — and the
+    /// transcript the CLI persisted for it — instead of beginning over.
+    pub fn set_conversation_agent_session(&self, id: i64, session_id: &str) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let result = conn.execute(
+            "UPDATE conversations SET agent_session_id = ?1 WHERE id = ?2",
+            params![session_id, id],
+        );
+        if let Err(err) = result {
+            Self::report("set conversation session", &err);
+        }
+    }
+
     /// Appends a message to a conversation's history and marks the
     /// conversation as the most recently active.
     pub fn insert_message(&self, conversation_id: i64, role: StoredRole, text: &str) {
@@ -519,6 +547,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < 1 {
         conn.execute_batch(SCHEMA_V1)?;
+    }
+    if version < 2 {
+        conn.execute_batch(SCHEMA_V2)?;
+    }
+    if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
     Ok(())
@@ -527,6 +560,10 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fixed session id, so the round-trip test can assert the exact
+    /// string survives a restart.
+    const SESSION_ID: &str = "0f1e2d3c-4b5a-9876-fedc-ba9876543210";
 
     fn temp_store(name: &str) -> (Store, PathBuf) {
         let dir =
@@ -568,6 +605,7 @@ mod tests {
                 thinking: ThinkingEffort::Off,
             },
         );
+        store.set_conversation_agent_session(conversation, SESSION_ID);
         store.set_project_expanded(project_id, false);
 
         // Reopen the same file, the way a restart would.
@@ -593,6 +631,8 @@ mod tests {
                 thinking: ThinkingEffort::Off,
             }
         );
+        // The CLI session id survives, so the next start resumes it.
+        assert_eq!(stored.agent_session_id.as_deref(), Some(SESSION_ID));
         assert_eq!(
             stored.worktree,
             Some((
@@ -615,6 +655,41 @@ mod tests {
         );
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2() {
+        // A database written before the session-id column existed: opening
+        // it with this build must add the column and keep the data, or an
+        // upgrade would lose every stored conversation.
+        let dir =
+            std::env::temp_dir().join(format!("multicoder-store-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+            conn.execute("INSERT INTO projects (path) VALUES ('/tmp/code/app')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (project_id, title, agent_kind, thinking, updated_at) \
+                 VALUES (1, 'old conversation', 'claude', 'off', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open_at(&path);
+        let projects = store.load_projects();
+        assert_eq!(projects.len(), 1);
+        let conversation = &projects[0].conversations[0];
+        assert_eq!(conversation.title, "old conversation");
+        // The migrated column reads as empty until the next start fills it.
+        assert_eq!(conversation.agent_session_id, None);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
