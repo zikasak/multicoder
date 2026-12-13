@@ -892,7 +892,9 @@ impl TextArea {
             .text_color(rgb(0xa6adc8))
             .child(div().truncate().child(format!(
                 "{} · {} · {}",
-                self.selector_provider, self.selector_model, self.selector_thinking.label()
+                self.selector_provider,
+                self.selector_model,
+                self.selector_thinking.label()
             )))
             .when(self.selector_expandable, |this| {
                 this.cursor_pointer()
@@ -941,17 +943,15 @@ impl TextArea {
                                     .text_color(rgb(0x1e1e2e))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0xb4befe)))
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.submit(&Submit, window, cx)
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit(&Submit, window, cx)
+                                    }))
                             })
                             .when(!enabled, |this| {
                                 this.bg(rgb(0x313244)).text_color(rgb(0x6c7086))
                             })
                             .child("Send"),
-                    )
+                    ),
             )
     }
 }
@@ -1421,12 +1421,8 @@ pub fn model_modal(
             MouseButton::Left,
             cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_modal(window, cx)),
         )
-        .on_action(cx.listener(|this, _: &ModalClose, window, cx| {
-            this.close_modal(window, cx)
-        }))
-        .on_action(cx.listener(|this, _: &ModalSelect, window, cx| {
-            this.modal_select(window, cx)
-        }))
+        .on_action(cx.listener(|this, _: &ModalClose, window, cx| this.close_modal(window, cx)))
+        .on_action(cx.listener(|this, _: &ModalSelect, window, cx| this.modal_select(window, cx)))
         .on_action(cx.listener(|this, _: &ModalUp, _, cx| this.modal_up(cx)))
         .on_action(cx.listener(|this, _: &ModalDown, _, cx| this.modal_down(cx)))
         .flex()
@@ -1465,52 +1461,58 @@ fn rail_column(data: &ModelModalData, cx: &mut Context<Workspace>) -> impl IntoE
         .p_2()
         .border_r_1()
         .border_color(rgb(0x313244))
-        .children(
-            data.rails.iter().enumerate().map(|(ix, rail)| {
-                let active = ix == data.active_rail;
-                let interactive = rail.state != RailState::Loading;
-                div()
-                    .id(("modal-rail", ix))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .when(active, |this| this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4)))
-                    .when(!active, |this| {
-                        this.text_color(rgb(0x9399b2))
-                            .hover(|style| style.bg(rgb(0x1e1e2e)).text_color(rgb(0xcdd6f4)))
-                    })
-                    .when(interactive, |this| {
-                        this.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_rail(ix, window, cx)
-                            }))
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(22.))
-                            .rounded_sm()
-                            .bg(rgb(0x313244))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(rgb(0xa6adc8))
-                            .child(
-                                rail.label
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('?')
-                                    .to_ascii_uppercase()
-                                    .to_string(),
-                            ),
+        .children(data.rails.iter().enumerate().map(|(ix, rail)| {
+            let active = ix == data.active_rail;
+            let interactive = rail.state != RailState::Loading;
+            div()
+                .id(("modal-rail", ix))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .when(active, |this| {
+                    this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
+                })
+                .when(!active, |this| {
+                    this.text_color(rgb(0x9399b2))
+                        .hover(|style| style.bg(rgb(0x1e1e2e)).text_color(rgb(0xcdd6f4)))
+                })
+                .when(interactive, |this| {
+                    this.cursor_pointer().on_click(
+                        cx.listener(move |this, _, window, cx| this.select_rail(ix, window, cx)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(rail.label.clone()))
-            }),
-        )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(22.))
+                        .rounded_sm()
+                        .bg(rgb(0x313244))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(0xa6adc8))
+                        .child(
+                            rail.label
+                                .chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_ascii_uppercase()
+                                .to_string(),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(rail.label.clone()),
+                )
+        }))
 }
 
 fn model_column(
@@ -1545,52 +1547,50 @@ fn model_column(
                                 .text_color(rgb(0x6c7086))
                                 .child(notice.clone())
                         }))
-                        .children(
-                            data.rows.iter().enumerate().map(|(ix, row)| {
-                                let highlighted = ix == data.highlight;
-                                div()
-                                    .id(("modal-model", ix))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .when(highlighted || row.selected, |this| {
-                                        this.bg(rgb(0x313244))
-                                    })
-                                    .text_color(if highlighted || row.selected {
-                                        rgb(0xcdd6f4)
-                                    } else {
-                                        rgb(0x9399b2)
-                                    })
-                                    .hover(|style| style.text_color(rgb(0xcdd6f4)))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().truncate().text_sm().child(row.name.clone()))
-                                            .when(row.detail.is_some(), |this| {
-                                                this.child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x6c7086))
-                                                        .child(row.detail.clone().unwrap_or_default()),
-                                                )
-                                            }),
+                        .children(data.rows.iter().enumerate().map(|(ix, row)| {
+                            let highlighted = ix == data.highlight;
+                            div()
+                                .id(("modal-model", ix))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(highlighted || row.selected, |this| this.bg(rgb(0x313244)))
+                                .text_color(if highlighted || row.selected {
+                                    rgb(0xcdd6f4)
+                                } else {
+                                    rgb(0x9399b2)
+                                })
+                                .hover(|style| style.text_color(rgb(0xcdd6f4)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().truncate().text_sm().child(row.name.clone()))
+                                        .when(row.detail.is_some(), |this| {
+                                            this.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x6c7086))
+                                                    .child(row.detail.clone().unwrap_or_default()),
+                                            )
+                                        }),
+                                )
+                                .when(row.selected, |this| {
+                                    this.child(
+                                        div().flex_none().text_color(rgb(0xa6e3a1)).child("✓"),
                                     )
-                                    .when(row.selected, |this| {
-                                        this.child(div().flex_none().text_color(rgb(0xa6e3a1)).child("✓"))
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pick_model(active_rail, ix, window, cx)
-                                    }))
-                            }),
-                        ),
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick_model(active_rail, ix, window, cx)
+                                }))
+                        })),
                 )
                 .child(
                     div()
@@ -1619,7 +1619,13 @@ fn thinking_column(data: &ModelModalData, cx: &mut Context<Workspace>) -> impl I
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(div().flex_none().text_xs().text_color(rgb(0x6c7086)).child("Thinking"))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(0x6c7086))
+                        .child("Thinking"),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1632,28 +1638,33 @@ fn thinking_column(data: &ModelModalData, cx: &mut Context<Workspace>) -> impl I
         )
         .child(div().h(px(1.)).bg(rgb(0x313244)))
         .children(
-            data.thinking.iter().enumerate().map(|(ix, (effort, selected))| {
-                let effort = *effort;
-                let selected = *selected;
-                div()
-                    .id(("modal-thinking", ix))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(if selected { rgb(0xcdd6f4) } else { rgb(0x9399b2) })
-                    .hover(|style| style.bg(rgb(0x1e1e2e)))
-                    .child(div().text_sm().child(effort.label()))
-                    .when(selected, |this| {
-                        this.child(div().text_color(rgb(0xa6e3a1)).child("✓"))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_thinking(effort, cx)
-                    }))
-            }),
+            data.thinking
+                .iter()
+                .enumerate()
+                .map(|(ix, (effort, selected))| {
+                    let effort = *effort;
+                    let selected = *selected;
+                    div()
+                        .id(("modal-thinking", ix))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_color(if selected {
+                            rgb(0xcdd6f4)
+                        } else {
+                            rgb(0x9399b2)
+                        })
+                        .hover(|style| style.bg(rgb(0x1e1e2e)))
+                        .child(div().text_sm().child(effort.label()))
+                        .when(selected, |this| {
+                            this.child(div().text_color(rgb(0xa6e3a1)).child("✓"))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_thinking(effort, cx)))
+                }),
         )
 }
 
@@ -1707,7 +1718,8 @@ impl SearchField {
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        utf16_offset_for_utf8(&self.value, range.start)..utf16_offset_for_utf8(&self.value, range.end)
+        utf16_offset_for_utf8(&self.value, range.start)
+            ..utf16_offset_for_utf8(&self.value, range.end)
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
@@ -1879,8 +1891,9 @@ impl SearchField {
     /// The byte offset a point lands on, measured against the last painted line.
     fn offset_for_point(&self, position: Point<Pixels>) -> usize {
         self.last_line.as_ref().map_or(0, |line| {
-            let index =
-                line.unwrapped_layout.closest_index_for_x(position.x - self.last_bounds.left());
+            let index = line
+                .unwrapped_layout
+                .closest_index_for_x(position.x - self.last_bounds.left());
             index.clamp(0, self.value.len())
         })
     }
@@ -1945,7 +1958,11 @@ impl Render for SearchField {
             .px_3()
             .py_2p5()
             .border_b_1()
-            .border_color(if focused { rgb(0x89b4fa) } else { rgb(0x313244) })
+            .border_color(if focused {
+                rgb(0x89b4fa)
+            } else {
+                rgb(0x313244)
+            })
             .text_sm()
             .child(SearchInputElement { field: cx.entity() })
     }
@@ -2068,8 +2085,13 @@ impl EntityInputHandler for SearchField {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let line = self.last_line.as_ref()?;
-        let local = line.unwrapped_layout.closest_index_for_x(point.x - self.last_bounds.left());
-        Some(utf16_offset_for_utf8(&self.value, local.clamp(0, self.value.len())))
+        let local = line
+            .unwrapped_layout
+            .closest_index_for_x(point.x - self.last_bounds.left());
+        Some(utf16_offset_for_utf8(
+            &self.value,
+            local.clamp(0, self.value.len()),
+        ))
     }
 }
 
@@ -2115,25 +2137,29 @@ impl Element for SearchInputElement {
 
         let mut layout_style = Style::default();
         layout_style.size.width = relative(1.).into();
-        let layout_id = window.request_measured_layout(layout_style, move |known, available, window, _cx| {
-            let width = known.width.or(match available.width {
-                AvailableSpace::Definite(width) => Some(width),
-                _ => None,
+        let layout_id =
+            window.request_measured_layout(layout_style, move |known, available, window, _cx| {
+                let width = known.width.or(match available.width {
+                    AvailableSpace::Definite(width) => Some(width),
+                    _ => None,
+                });
+                let run = TextRun {
+                    len: text.len(),
+                    color: Hsla::from(rgb(if is_placeholder { 0x6c7086 } else { 0xcdd6f4 })),
+                    font: style.font(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = shape_lines(&[(text.clone(), vec![run])], font_size, None, window);
+                let width = width.unwrap_or_else(|| {
+                    shaped
+                        .iter()
+                        .map(|line| line.width())
+                        .fold(px(0.), Pixels::max)
+                });
+                size(width, window.line_height())
             });
-            let run = TextRun {
-                len: text.len(),
-                color: Hsla::from(rgb(if is_placeholder { 0x6c7086 } else { 0xcdd6f4 })),
-                font: style.font(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = shape_lines(&[(text.clone(), vec![run])], font_size, None, window);
-            let width = width.unwrap_or_else(|| {
-                shaped.iter().map(|line| line.width()).fold(px(0.), Pixels::max)
-            });
-            size(width, window.line_height())
-        });
         (layout_id, ())
     }
 
@@ -2187,7 +2213,10 @@ impl Element for SearchInputElement {
             Some(fill(
                 Bounds::from_corners(
                     point(
-                        bounds.left() + line.unwrapped_layout.x_for_index(field.selected_range.start),
+                        bounds.left()
+                            + line
+                                .unwrapped_layout
+                                .x_for_index(field.selected_range.start),
                         bounds.top(),
                     ),
                     point(
@@ -2240,7 +2269,9 @@ impl Element for SearchInputElement {
                 field.last_bounds = bounds;
             });
         }
-        if focus_handle.is_focused(window) && let Some(cursor) = prepaint.cursor.take() {
+        if focus_handle.is_focused(window)
+            && let Some(cursor) = prepaint.cursor.take()
+        {
             window.paint_quad(cursor);
         }
     }

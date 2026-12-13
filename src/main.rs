@@ -2,6 +2,7 @@ mod claude;
 mod markdown;
 mod pi;
 mod scrollbar;
+mod shell_env;
 mod store;
 mod text_area;
 mod updater;
@@ -18,6 +19,10 @@ use workspace::Workspace;
 actions!(multicoder, [Quit]);
 
 fn main() {
+    // Before anything spawns a thread: a GUI-launched app has launchd's
+    // bare `PATH`, on which neither `claude` nor `pi` (nor `node`) is found.
+    shell_env::import_login_path();
+
     application().run(|cx: &mut App| {
         // A previous update may have parked the installation it replaced at
         // a `.old` backup path next to this one; now that the new version
