@@ -107,17 +107,14 @@ async fn fetch_models() -> Result<Vec<PiModel>, String> {
 /// the app that spawned it, so opening the model picker raised a burst of
 /// TCC prompts naming MultiCoder. The catalog comes from pi's global config
 /// and providers, not the working directory, so an empty folder lists the
-/// same models. Falls back to the system temp dir if the folder can't be
-/// created.
+/// same models. Falls back to the system temp dir when there is no home
+/// directory or the folder can't be created. With no home there is no
+/// writable place to anchor `.multicoder`; `/` would need root.
 fn probe_dir() -> PathBuf {
-    let dir = std::env::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/"))
-        .join(".multicoder")
-        .join("pi-probe");
-    match std::fs::create_dir_all(&dir) {
-        Ok(()) => dir,
-        Err(_) => std::env::temp_dir(),
-    }
+    std::env::home_dir()
+        .map(|home| home.join(".multicoder").join("pi-probe"))
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// What a conversation's pi session streams back to the UI.
