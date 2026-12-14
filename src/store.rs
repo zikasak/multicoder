@@ -245,9 +245,15 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        // WAL with NORMAL sync skips most fsyncs on these main-thread writes;
+        // a power loss may drop the last commits but never corrupts the file.
         // Foreign keys are off by default in SQLite; the cascade deletes
         // below depend on them being on.
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
         migrate(&conn)?;
         Ok(conn)
     }
