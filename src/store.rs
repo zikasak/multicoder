@@ -28,6 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use claude_codes::ClaudeModel;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::permissions::Permissions;
 use crate::text_area::ThinkingEffort;
 
 /// The database file, relative to the home directory.
@@ -35,7 +36,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -85,6 +86,14 @@ ALTER TABLE conversations ADD COLUMN agent_session_id TEXT;
 /// behaviour they had.
 const SCHEMA_V3: &str = "
 ALTER TABLE conversations ADD COLUMN allow_edits INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Schema version 4: the permission mode that replaced the edit switch. A
+/// conversation that allowed edits keeps doing so; one that didn't becomes
+/// supervised. `allow_edits` stays behind, unused.
+const SCHEMA_V4: &str = "
+ALTER TABLE conversations ADD COLUMN permissions TEXT NOT NULL DEFAULT 'supervised';
+UPDATE conversations SET permissions = 'edits' WHERE allow_edits != 0;
 ";
 
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
@@ -160,8 +169,8 @@ pub struct StoredConversation {
     /// Where the agent works: the worktree checkout (path, branch), or
     /// `None` for the project folder itself.
     pub worktree: Option<(PathBuf, String)>,
-    /// Whether the conversation's agent may edit files.
-    pub allow_edits: bool,
+    /// What the conversation's agent may do without asking.
+    pub permissions: Permissions,
     /// Oldest first.
     pub messages: Vec<StoredMessage>,
 }
@@ -287,7 +296,7 @@ impl Store {
             .prepare(
                 "SELECT id, project_id, title, agent_kind, claude_model, pi_provider, \
                  pi_model, thinking, worktree_path, worktree_branch, agent_session_id, \
-                 allow_edits \
+                 permissions \
                  FROM conversations WHERE project_id = ?1 \
                  ORDER BY updated_at DESC, id DESC",
             )
@@ -327,7 +336,7 @@ impl Store {
                         agent,
                         agent_session_id: row.get("agent_session_id")?,
                         worktree,
-                        allow_edits: row.get::<_, i64>("allow_edits")? != 0,
+                        permissions: Permissions::parse(&row.get::<_, String>("permissions")?),
                         messages: Vec::new(),
                     })
                 })
@@ -533,17 +542,17 @@ impl Store {
         }
     }
 
-    /// Remembers a conversation's edit switch.
-    pub fn set_conversation_allow_edits(&self, id: i64, allow: bool) {
+    /// Remembers a conversation's permission mode.
+    pub fn set_conversation_permissions(&self, id: i64, permissions: Permissions) {
         let Some(conn) = self.conn.as_ref() else {
             return;
         };
         let result = conn.execute(
-            "UPDATE conversations SET allow_edits = ?1 WHERE id = ?2",
-            params![i64::from(allow), id],
+            "UPDATE conversations SET permissions = ?1 WHERE id = ?2",
+            params![permissions.as_str(), id],
         );
         if let Err(err) = result {
-            Self::report("set conversation edits", &err);
+            Self::report("set conversation permissions", &err);
         }
     }
 
@@ -584,6 +593,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 3 {
         conn.execute_batch(SCHEMA_V3)?;
+    }
+    if version < 4 {
+        conn.execute_batch(SCHEMA_V4)?;
     }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -640,7 +652,7 @@ mod tests {
             },
         );
         store.set_conversation_agent_session(conversation, SESSION_ID);
-        store.set_conversation_allow_edits(conversation, true);
+        store.set_conversation_permissions(conversation, Permissions::FullAccess);
         store.set_project_expanded(project_id, false);
 
         // Reopen the same file, the way a restart would.
@@ -668,7 +680,7 @@ mod tests {
         );
         // The CLI session id survives, so the next start resumes it.
         assert_eq!(stored.agent_session_id.as_deref(), Some(SESSION_ID));
-        assert!(stored.allow_edits);
+        assert_eq!(stored.permissions, Permissions::FullAccess);
         assert_eq!(
             stored.worktree,
             Some((
@@ -724,8 +736,51 @@ mod tests {
         assert_eq!(conversation.title, "old conversation");
         // The migrated column reads as empty until the next start fills it.
         assert_eq!(conversation.agent_session_id, None);
-        // Conversations from before the edit switch stay read-only.
-        assert!(!conversation.allow_edits);
+        // Conversations from before the edit switch become supervised.
+        assert_eq!(conversation.permissions, Permissions::Supervised);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v3_edit_switch_migrates_to_permission_modes() {
+        // An edit switch that was on keeps allowing edits; one that was off
+        // asks before every change, the closest match to read-only.
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-store-migrate-v3-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.execute_batch("PRAGMA user_version = 3").unwrap();
+            conn.execute("INSERT INTO projects (path) VALUES ('/tmp/code/app')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO conversations \
+                 (project_id, title, agent_kind, thinking, updated_at, allow_edits) \
+                 VALUES (1, 'editing', 'claude', 'off', 1, 1), (1, 'reading', 'claude', 'off', 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open_at(&path);
+        let conversations = &store.load_projects()[0].conversations;
+        let mode = |title: &str| {
+            conversations
+                .iter()
+                .find(|conversation| conversation.title == title)
+                .unwrap()
+                .permissions
+        };
+        assert_eq!(mode("editing"), Permissions::AllowEdits);
+        assert_eq!(mode("reading"), Permissions::Supervised);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -800,7 +855,7 @@ mod tests {
         store.rename_conversation(1, "t");
         store.touch_conversation(1);
         store.set_conversation_worktree(1, None);
-        store.set_conversation_allow_edits(1, true);
+        store.set_conversation_permissions(1, Permissions::AllowEdits);
         store.set_conversation_agent(
             1,
             &StoredAgent::Claude {

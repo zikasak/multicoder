@@ -1,5 +1,6 @@
 mod claude;
 mod markdown;
+mod permissions;
 mod pi;
 mod scrollbar;
 mod shell_env;
