@@ -36,7 +36,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -94,6 +94,13 @@ ALTER TABLE conversations ADD COLUMN allow_edits INTEGER NOT NULL DEFAULT 0;
 const SCHEMA_V4: &str = "
 ALTER TABLE conversations ADD COLUMN permissions TEXT NOT NULL DEFAULT 'supervised';
 UPDATE conversations SET permissions = 'edits' WHERE allow_edits != 0;
+";
+
+/// Schema version 5: where a conversation's worktree branches off — the
+/// workspace's `WorktreeSource` spelling (`origin`, `checkout`, or
+/// `branch:<name>`). Rows written before it read as the default.
+const SCHEMA_V5: &str = "
+ALTER TABLE conversations ADD COLUMN worktree_source TEXT;
 ";
 
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
@@ -157,6 +164,17 @@ pub struct StoredMessage {
     pub text: String,
 }
 
+/// Where a conversation's agent works: the worktree checkout it runs in,
+/// its branch, and the source that branch was cut from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    /// The workspace's `WorktreeSource` spelling: `origin`, `checkout`, or
+    /// `branch:<name>`.
+    pub source: String,
+}
+
 /// A stored conversation with its history.
 pub struct StoredConversation {
     pub id: i64,
@@ -166,9 +184,9 @@ pub struct StoredConversation {
     /// it has started. `None` until the first prompt, or when the store is
     /// disabled.
     pub agent_session_id: Option<String>,
-    /// Where the agent works: the worktree checkout (path, branch), or
-    /// `None` for the project folder itself.
-    pub worktree: Option<(PathBuf, String)>,
+    /// Where the agent works: the worktree checkout, or `None` for the
+    /// project folder itself.
+    pub worktree: Option<StoredWorktree>,
     /// What the conversation's agent may do without asking.
     pub permissions: Permissions,
     /// Oldest first.
@@ -295,8 +313,8 @@ impl Store {
         let mut conversation_rows = conn
             .prepare(
                 "SELECT id, project_id, title, agent_kind, claude_model, pi_provider, \
-                 pi_model, thinking, worktree_path, worktree_branch, agent_session_id, \
-                 permissions \
+                 pi_model, thinking, worktree_path, worktree_branch, worktree_source, \
+                 agent_session_id, permissions \
                  FROM conversations WHERE project_id = ?1 \
                  ORDER BY updated_at DESC, id DESC",
             )
@@ -327,7 +345,13 @@ impl Store {
                         row.get::<_, Option<String>>("worktree_path")?,
                         row.get::<_, Option<String>>("worktree_branch")?,
                     ) {
-                        (Some(path), Some(branch)) => Some((PathBuf::from(path), branch)),
+                        (Some(path), Some(branch)) => Some(StoredWorktree {
+                            path: PathBuf::from(path),
+                            branch,
+                            source: row
+                                .get::<_, Option<String>>("worktree_source")?
+                                .unwrap_or_default(),
+                        }),
                         _ => None,
                     };
                     Ok(StoredConversation {
@@ -480,17 +504,22 @@ impl Store {
     }
 
     /// Sets or clears the worktree a conversation's agent works in.
-    pub fn set_conversation_worktree(&self, id: i64, worktree: Option<(PathBuf, String)>) {
+    pub fn set_conversation_worktree(&self, id: i64, worktree: Option<StoredWorktree>) {
         let Some(conn) = self.conn.as_ref() else {
             return;
         };
-        let (path, branch) = match worktree {
-            Some((path, branch)) => (Some(path.to_string_lossy().to_string()), Some(branch)),
-            None => (None, None),
+        let (path, branch, source) = match worktree {
+            Some(worktree) => (
+                Some(worktree.path.to_string_lossy().to_string()),
+                Some(worktree.branch),
+                Some(worktree.source),
+            ),
+            None => (None, None, None),
         };
         let result = conn.execute(
-            "UPDATE conversations SET worktree_path = ?1, worktree_branch = ?2 WHERE id = ?3",
-            params![path, branch, id],
+            "UPDATE conversations SET worktree_path = ?1, worktree_branch = ?2, \
+             worktree_source = ?3 WHERE id = ?4",
+            params![path, branch, source, id],
         );
         if let Err(err) = result {
             Self::report("update conversation worktree", &err);
@@ -597,6 +626,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if version < 4 {
         conn.execute_batch(SCHEMA_V4)?;
     }
+    if version < 5 {
+        conn.execute_batch(SCHEMA_V5)?;
+    }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
@@ -638,10 +670,11 @@ mod tests {
         store.rename_conversation(conversation, "hello");
         store.set_conversation_worktree(
             conversation,
-            Some((
-                PathBuf::from("/tmp/wt/app"),
-                "multicoder/conversation-1".to_string(),
-            )),
+            Some(StoredWorktree {
+                path: PathBuf::from("/tmp/wt/app"),
+                branch: "multicoder/conversation-1".to_string(),
+                source: "checkout".to_string(),
+            }),
         );
         store.set_conversation_agent(
             conversation,
@@ -683,10 +716,11 @@ mod tests {
         assert_eq!(stored.permissions, Permissions::FullAccess);
         assert_eq!(
             stored.worktree,
-            Some((
-                PathBuf::from("/tmp/wt/app"),
-                "multicoder/conversation-1".to_string()
-            ))
+            Some(StoredWorktree {
+                path: PathBuf::from("/tmp/wt/app"),
+                branch: "multicoder/conversation-1".to_string(),
+                source: "checkout".to_string(),
+            })
         );
         assert_eq!(
             stored.messages,

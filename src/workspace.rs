@@ -13,11 +13,12 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::claude::{ClaudeEvent, ClaudeSession};
+use crate::git;
 use crate::markdown;
 use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
-use crate::store::{Store, StoredAgent, StoredRole};
+use crate::store::{Store, StoredAgent, StoredRole, StoredWorktree};
 use crate::text_area::{
     ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
     ThinkingEffort, ToggleSelector, model_modal,
@@ -245,8 +246,80 @@ enum AgentEvent {
 enum Workdir {
     /// Directly in the project folder.
     Project,
-    /// In a git worktree of the project, on its own branch.
-    Worktree { path: PathBuf, branch: SharedString },
+    /// In a git worktree of the project, on its own branch, cut from
+    /// `source`.
+    Worktree {
+        path: PathBuf,
+        branch: SharedString,
+        source: WorktreeSource,
+    },
+}
+
+/// Where a conversation's worktree branches off.
+#[derive(Clone, PartialEq)]
+enum WorktreeSource {
+    /// The repository's default branch on origin, e.g. `origin/main`.
+    Origin,
+    /// Whatever the project folder has checked out right now.
+    Checkout,
+    /// A named branch of the project.
+    Branch(String),
+}
+
+impl WorktreeSource {
+    /// The label the picker shows for this source.
+    fn label(&self) -> SharedString {
+        match self {
+            Self::Origin => "origin (default branch)".into(),
+            Self::Checkout => "current checkout".into(),
+            Self::Branch(name) => name.clone().into(),
+        }
+    }
+
+    /// The store's spelling of the source.
+    fn to_stored(&self) -> String {
+        match self {
+            Self::Origin => "origin".to_string(),
+            Self::Checkout => "checkout".to_string(),
+            Self::Branch(name) => format!("branch:{name}"),
+        }
+    }
+
+    /// A stored source back to its runtime form; anything unknown — and
+    /// the empty string of rows written before the column — reads as the
+    /// default.
+    fn from_stored(stored: &str) -> Self {
+        match stored {
+            "checkout" => Self::Checkout,
+            _ => stored
+                .strip_prefix("branch:")
+                .filter(|name| !name.is_empty())
+                .map(|name| Self::Branch(name.to_string()))
+                .unwrap_or(Self::Origin),
+        }
+    }
+}
+
+/// The worktree source dropdown under the picker, when it is open.
+enum WorktreeMenu {
+    Closed,
+    /// Fetching this project's branches for the dropdown's list.
+    Loading(PathBuf),
+    /// The dropdown is open over these branches.
+    Open(Vec<String>),
+    /// The branch fetch failed; the dropdown says so.
+    Failed(String),
+}
+
+/// A worktree check-out started for a conversation's first prompt: where
+/// it lands and what it is cut from. The prompts waiting for it live on
+/// the conversation.
+struct WorktreeStart {
+    db_id: i64,
+    path: PathBuf,
+    branch: String,
+    source: WorktreeSource,
+    project_path: PathBuf,
 }
 
 struct Conversation {
@@ -255,6 +328,19 @@ struct Conversation {
     db_id: i64,
     title: SharedString,
     workdir: Workdir,
+    /// Whether the conversation runs in a worktree. A pending choice
+    /// until the first prompt checks one out; fixed once the conversation
+    /// has started.
+    worktree: bool,
+    /// Where the worktree will branch off; only consulted until it
+    /// exists.
+    worktree_source: WorktreeSource,
+    /// A `git worktree add` running for the first prompt.
+    worktree_creating: bool,
+    /// Prompts that arrived while the worktree was being created. They
+    /// wait for the check-out and are sent in order once the session
+    /// starts; a failed attempt leaves them waiting for the next one.
+    queued_prompts: Vec<String>,
     messages: Vec<Message>,
     /// Which coding agent the conversation runs when it starts.
     agent_kind: AgentKind,
@@ -312,6 +398,10 @@ impl Conversation {
             db_id: 0,
             title: title.into(),
             workdir: Workdir::Project,
+            worktree: false,
+            worktree_source: WorktreeSource::Origin,
+            worktree_creating: false,
+            queued_prompts: Vec::new(),
             messages,
             agent_kind,
             model,
@@ -330,18 +420,31 @@ impl Conversation {
         Self::new("New conversation", Vec::new(), default_model(), cx)
     }
 
-    fn in_worktree(mut self, path: PathBuf, branch: impl Into<SharedString>) -> Self {
+    fn in_worktree(
+        mut self,
+        path: PathBuf,
+        branch: impl Into<SharedString>,
+        source: WorktreeSource,
+    ) -> Self {
         self.workdir = Workdir::Worktree {
             path,
             branch: branch.into(),
+            source,
         };
         self
     }
 
+    /// Marks the conversation as running in a worktree, the way a stored
+    /// worktree or the picker's choice does.
+    fn with_worktree(mut self) -> Self {
+        self.worktree = true;
+        self
+    }
+
     /// The folder the conversation's agent works in.
-    fn path<'a>(&'a self, project: &'a Project) -> &'a Path {
+    fn path<'a>(&'a self, project_path: &'a Path) -> &'a Path {
         match &self.workdir {
-            Workdir::Project => &project.path,
+            Workdir::Project => project_path,
             Workdir::Worktree { path, .. } => path,
         }
     }
@@ -474,6 +577,9 @@ pub struct Workspace {
     selected: Option<Selection>,
     /// Numbers worktree branches; seeded from the highest stored number.
     worktree_count: usize,
+    /// The worktree source dropdown of the selected conversation, when
+    /// open.
+    worktree_menu: WorktreeMenu,
     /// pi's model catalog, filled lazily when a conversation picks pi.
     pi_models: PiModelsState,
     /// What the sidebar footer's update control is doing or showing.
@@ -509,6 +615,7 @@ impl Workspace {
             projects,
             selected,
             worktree_count,
+            worktree_menu: WorktreeMenu::Closed,
             pi_models: PiModelsState::NotLoaded,
             update: UpdateState::Idle,
             can_update: updater::install_target().is_some(),
@@ -567,8 +674,14 @@ impl Workspace {
                         conversation.db_id = stored.id;
                         conversation.agent_session_id = stored.agent_session_id.clone();
                         conversation.permissions = stored.permissions;
-                        if let Some((path, branch)) = &stored.worktree {
-                            conversation = conversation.in_worktree(path.clone(), branch.clone());
+                        if let Some(stored_worktree) = &stored.worktree {
+                            conversation = conversation
+                                .in_worktree(
+                                    stored_worktree.path.clone(),
+                                    stored_worktree.branch.clone(),
+                                    WorktreeSource::from_stored(&stored_worktree.source),
+                                )
+                                .with_worktree();
                         }
                         conversation
                     })
@@ -654,8 +767,59 @@ impl Workspace {
         // lives on for the later ones.
         let mut backend = conversation.agent.clone();
         let mut stream = None;
-        if backend.is_none() {
-            let path = conversation.path(project).to_path_buf();
+        if backend.is_none()
+            && conversation.worktree
+            && matches!(conversation.workdir, Workdir::Project)
+        {
+            // The conversation wants a worktree but has none yet: this
+            // first prompt checks one out, and the prompt — plus any that
+            // arrive while `git worktree add` runs — waits for it to
+            // settle before the session starts. A conversation that
+            // already has a worktree, stored or fresh, skips this and
+            // starts straight in it.
+            conversation.queued_prompts.push(text.to_string());
+            if !conversation.worktree_creating {
+                self.worktree_count += 1;
+                let branch = format!("multicoder/conversation-{}", self.worktree_count);
+                let path = worktree_path(project, &branch);
+                conversation.worktree_creating = true;
+                let start = WorktreeStart {
+                    db_id: conversation.db_id,
+                    path,
+                    branch,
+                    source: conversation.worktree_source.clone(),
+                    project_path: project.path.clone(),
+                };
+                let prompt = conversation.prompt.clone();
+                let (run_path, run_branch, run_source, run_project) = (
+                    start.path.clone(),
+                    start.branch.clone(),
+                    start.source.clone(),
+                    start.project_path.clone(),
+                );
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+                    std::thread::spawn(move || {
+                        let result = (|| -> Result<(), String> {
+                            let from = match &run_source {
+                                WorktreeSource::Origin => git::default_branch(&run_project)?,
+                                WorktreeSource::Checkout => "HEAD".to_string(),
+                                WorktreeSource::Branch(name) => name.clone(),
+                            };
+                            git::add_worktree(&run_project, &run_path, &run_branch, &from)
+                        })();
+                        let _ = result_tx.send(result);
+                    });
+                    let result = result_rx.recv().await;
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.finish_worktree_start(prompt, start, result, window, cx)
+                        })
+                        .ok();
+                })
+                .detach();
+            }
+        } else if backend.is_none() {
             // The CLI keeps its own transcript of every session under an
             // id, so a conversation continues where it left off after a
             // restart: a stored id resumes that session, and a fresh
@@ -669,44 +833,9 @@ impl Workspace {
             conversation.agent_session_id = Some(session_id_text.clone());
             self.store
                 .set_conversation_agent_session(conversation.db_id, &session_id_text);
-            let (started, rx) = match conversation.agent_kind {
-                AgentKind::Claude => {
-                    let model = match &conversation.model {
-                        AgentModel::Claude { model, .. } => model.clone(),
-                        AgentModel::Pi { .. } => ClaudeModel::Sonnet,
-                    };
-                    let (session, rx) = ClaudeSession::start(
-                        &path,
-                        model,
-                        claude_effort(conversation.model.thinking()),
-                        session_id,
-                        resume,
-                        conversation.permissions,
-                    );
-                    (Backend::Claude(session), AgentStream::Claude(rx))
-                }
-                AgentKind::Pi => {
-                    let (provider, model, thinking) = match &conversation.model {
-                        AgentModel::Pi {
-                            provider,
-                            model,
-                            thinking,
-                        } => (Some(provider.clone()), Some(model.clone()), *thinking),
-                        AgentModel::Claude { .. } => (None, None, ThinkingEffort::Off),
-                    };
-                    let (session, rx) = PiSession::start(
-                        &path,
-                        provider.as_ref().map(SharedString::as_str),
-                        model.as_ref().map(SharedString::as_str),
-                        pi_thinking_level(thinking),
-                        &session_id_text,
-                        conversation.permissions,
-                    );
-                    (Backend::Pi(session), AgentStream::Pi(rx))
-                }
-            };
-            backend = Some(started.clone());
-            conversation.agent = Some(started);
+            let (started, rx) =
+                Self::start_agent(&mut conversation, &project.path, session_id, resume);
+            backend = Some(started);
             stream = Some(rx);
         }
 
@@ -851,8 +980,10 @@ impl Workspace {
             // Conversations open at their most recent message.
             conversation.scroll_handle.scroll_to_bottom();
             self.selected = Some(selection);
-            // The picker configures one conversation; switching away closes it.
+            // The picker configures one conversation; switching away closes
+            // it and the worktree source dropdown with it.
             self.modal_open = false;
+            self.worktree_menu = WorktreeMenu::Closed;
             cx.notify();
         }
         if let Some(focus) = self.prompt_focus_handle(cx) {
@@ -1063,37 +1194,265 @@ impl Workspace {
     }
 
     /// Moves a conversation that hasn't started yet between the project
-    /// folder and a fresh worktree.
+    /// folder and a worktree. The choice is only pending until the first
+    /// prompt — that is when `git worktree add` runs — so switching away
+    /// before then just clears it.
     fn set_worktree(&mut self, selection: Selection, worktree: bool, cx: &mut Context<Self>) {
-        let Some(project) = self.projects.get(selection.project) else {
-            return;
-        };
-        let Some(conversation) = project.conversations.get(selection.conversation) else {
+        let Some(conversation) = self.conversation(selection) else {
             return;
         };
         if !conversation.messages.is_empty()
-            || worktree == matches!(conversation.workdir, Workdir::Worktree { .. })
+            || conversation.worktree_creating
+            || worktree == conversation.worktree
         {
             return;
         }
-        let workdir = if worktree {
-            self.worktree_count += 1;
-            let branch = format!("multicoder/conversation-{}", self.worktree_count);
-            Workdir::Worktree {
-                path: worktree_path(project, &branch),
-                branch: branch.into(),
-            }
-        } else {
-            Workdir::Project
-        };
-        let stored_worktree = match &workdir {
-            Workdir::Project => None,
-            Workdir::Worktree { path, branch } => Some((path.clone(), branch.to_string())),
-        };
         let db_id = conversation.db_id;
-        self.projects[selection.project].conversations[selection.conversation].workdir = workdir;
-        self.store.set_conversation_worktree(db_id, stored_worktree);
+        self.worktree_menu = WorktreeMenu::Closed;
+        let conversation =
+            &mut self.projects[selection.project].conversations[selection.conversation];
+        conversation.worktree = worktree;
+        if !worktree {
+            // A worktree stored by an earlier run goes with the choice;
+            // this conversation has no worktree of its own yet.
+            conversation.workdir = Workdir::Project;
+            self.store.set_conversation_worktree(db_id, None);
+        }
         cx.notify();
+    }
+
+    /// Starts the conversation's agent session in `project_path` under
+    /// `session_id`: resuming restores the transcript the CLI persisted
+    /// for that id, and a fresh start pins the id for later resumes.
+    /// Returns the backend paired with its event stream.
+    fn start_agent(
+        conversation: &mut Conversation,
+        project_path: &Path,
+        session_id: Uuid,
+        resume: bool,
+    ) -> (Backend, AgentStream) {
+        let path = conversation.path(project_path).to_path_buf();
+        let (started, rx) = match conversation.agent_kind {
+            AgentKind::Claude => {
+                let model = match &conversation.model {
+                    AgentModel::Claude { model, .. } => model.clone(),
+                    AgentModel::Pi { .. } => ClaudeModel::Sonnet,
+                };
+                let (session, rx) = ClaudeSession::start(
+                    &path,
+                    model,
+                    claude_effort(conversation.model.thinking()),
+                    session_id,
+                    resume,
+                    conversation.permissions,
+                );
+                (Backend::Claude(session), AgentStream::Claude(rx))
+            }
+            AgentKind::Pi => {
+                let (provider, model, thinking) = match &conversation.model {
+                    AgentModel::Pi {
+                        provider,
+                        model,
+                        thinking,
+                    } => (Some(provider.clone()), Some(model.clone()), *thinking),
+                    AgentModel::Claude { .. } => (None, None, ThinkingEffort::Off),
+                };
+                let (session, rx) = PiSession::start(
+                    &path,
+                    provider.as_ref().map(SharedString::as_str),
+                    model.as_ref().map(SharedString::as_str),
+                    pi_thinking_level(thinking),
+                    &session_id.to_string(),
+                    conversation.permissions,
+                );
+                (Backend::Pi(session), AgentStream::Pi(rx))
+            }
+        };
+        conversation.agent = Some(started.clone());
+        (started, rx)
+    }
+
+    /// Starts the session a worktree-pending conversation's first prompt
+    /// waited for. A successful check-out becomes the workdir and the
+    /// session starts there; a failure is an in-conversation note and no
+    /// session starts — the prompts that waited keep waiting for the
+    /// next attempt, in order.
+    fn finish_worktree_start(
+        &mut self,
+        prompt: Entity<TextArea>,
+        start: WorktreeStart,
+        result: Option<Result<(), String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self
+            .projects
+            .iter_mut()
+            .flat_map(|project| project.conversations.iter_mut())
+            .find(|conversation| conversation.prompt == prompt)
+        else {
+            // The conversation went away while git ran; nothing claims
+            // the check-out, so it is removed again and only a failure is
+            // worth a log line.
+            if result.as_ref().is_some_and(Result::is_ok) {
+                let (project_path, path, branch) = (
+                    start.project_path.clone(),
+                    start.path.clone(),
+                    start.branch.clone(),
+                );
+                std::thread::spawn(move || {
+                    if let Err(err) = git::remove_worktree(&project_path, &path, &branch) {
+                        eprintln!("worktree: could not remove {}: {err}", path.display());
+                    }
+                });
+            }
+            return;
+        };
+        conversation.worktree_creating = false;
+        match result {
+            Some(Ok(())) => {
+                let stored_source = start.source.to_stored();
+                conversation.workdir = Workdir::Worktree {
+                    path: start.path.clone(),
+                    branch: start.branch.clone().into(),
+                    source: start.source,
+                };
+                self.store.set_conversation_worktree(
+                    start.db_id,
+                    Some(StoredWorktree {
+                        path: start.path,
+                        branch: start.branch,
+                        source: stored_source,
+                    }),
+                );
+            }
+            other => {
+                let err = match other {
+                    Some(Err(err)) => err,
+                    _ => "git did not finish".to_string(),
+                };
+                let text = format!("⚠️ Could not create worktree: {err}");
+                conversation.messages.push(Message {
+                    role: Role::Assistant,
+                    text: text.clone().into(),
+                });
+                self.store
+                    .insert_message(start.db_id, StoredRole::Assistant, &text);
+                conversation.scroll_handle.scroll_to_bottom();
+                cx.notify();
+                return;
+            }
+        }
+        // The session starts in the worktree that now exists, and every
+        // prompt that waited for it is sent in order.
+        let prompts = std::mem::take(&mut conversation.queued_prompts);
+        let (session_id, resume) = conversation
+            .agent_session_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok().map(|id| (id, true)))
+            .unwrap_or_else(|| (Uuid::new_v4(), false));
+        let session_id_text = session_id.to_string();
+        conversation.agent_session_id = Some(session_id_text.clone());
+        self.store
+            .set_conversation_agent_session(start.db_id, &session_id_text);
+        let (backend, stream) =
+            Self::start_agent(conversation, &start.project_path, session_id, resume);
+        cx.notify();
+        self.watch_agent(backend.id(), stream, window, cx);
+        for text in &prompts {
+            backend.send(text);
+        }
+    }
+
+    /// Remembers where the next worktree will branch off. The choice
+    /// sticks until a worktree exists; a created worktree's source is
+    /// fixed.
+    fn set_worktree_source(
+        &mut self,
+        selection: Selection,
+        source: WorktreeSource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self
+            .projects
+            .get(selection.project)
+            .and_then(|project| project.conversations.get(selection.conversation))
+        else {
+            return;
+        };
+        if matches!(conversation.workdir, Workdir::Worktree { .. })
+            || conversation.worktree_creating
+        {
+            return;
+        }
+        let conversation =
+            &mut self.projects[selection.project].conversations[selection.conversation];
+        conversation.worktree_source = source;
+        self.worktree_menu = WorktreeMenu::Closed;
+        cx.notify();
+    }
+
+    /// Opens or closes the worktree source dropdown. Opening it fetches
+    /// the project's branches for the list; only a pending choice opens
+    /// it — a created worktree's source is fixed.
+    fn toggle_worktree_menu(
+        &mut self,
+        selection: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.worktree_menu, WorktreeMenu::Closed) {
+            self.worktree_menu = WorktreeMenu::Closed;
+            cx.notify();
+            return;
+        }
+        let Some(conversation) = self.conversation(selection) else {
+            return;
+        };
+        if matches!(conversation.workdir, Workdir::Worktree { .. })
+            || conversation.worktree_creating
+        {
+            return;
+        }
+        let Some(project_path) = self
+            .projects
+            .get(selection.project)
+            .map(|project| project.path.clone())
+        else {
+            return;
+        };
+        self.worktree_menu = WorktreeMenu::Loading(project_path.clone());
+        cx.notify();
+
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let expected = project_path.clone();
+        std::thread::spawn(move || {
+            let _ = result_tx.send(git::branches(&project_path));
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = result_rx.recv().await;
+            workspace
+                .update(cx, |workspace, cx| {
+                    // The dropdown may have closed, or another project
+                    // opened, while the fetch ran; a stale result is
+                    // dropped.
+                    let still_open = matches!(
+                        &workspace.worktree_menu,
+                        WorktreeMenu::Loading(path) if *path == expected
+                    );
+                    if !still_open {
+                        return;
+                    }
+                    workspace.worktree_menu = match result {
+                        Some(Ok(branches)) => WorktreeMenu::Open(branches),
+                        Some(Err(err)) => WorktreeMenu::Failed(err),
+                        None => WorktreeMenu::Failed("git did not finish".to_string()),
+                    };
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// Changes what a conversation's agent may do unasked. A running
@@ -2076,7 +2435,7 @@ impl Workspace {
                             .text_xs()
                             .text_color(rgb(0x6c7086))
                             .truncate()
-                            .child(display_path(conversation.path(project))),
+                            .child(display_path(conversation.path(&project.path))),
                     ),
             )
             .child(Self::render_permissions_picker(selection, conversation, cx))
@@ -2231,15 +2590,29 @@ impl Workspace {
     }
 
     /// Lets a conversation that hasn't started choose between the project
-    /// folder and its own worktree.
+    /// folder and a worktree — checked out for real when the first prompt
+    /// arrives — and, while none exists yet, where that worktree branches
+    /// off.
     fn render_workdir_picker(
         &self,
         selection: Selection,
         conversation: &Conversation,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let in_worktree = matches!(conversation.workdir, Workdir::Worktree { .. });
-        let option = |id: &'static str, label: &'static str, active: bool, worktree: bool| {
+        let in_worktree = conversation.worktree;
+        let source = match &conversation.workdir {
+            Workdir::Worktree { source, .. } => source,
+            Workdir::Project => &conversation.worktree_source,
+        };
+        // A worktree that already exists — checked out or stored — has a
+        // fixed source; a pending choice is still editable.
+        let source_editable = !matches!(conversation.workdir, Workdir::Worktree { .. });
+
+        let option = |cx: &mut Context<Self>,
+                      id: &'static str,
+                      label: &'static str,
+                      active: bool,
+                      worktree: bool| {
             div()
                 .id(id)
                 .px_2p5()
@@ -2261,31 +2634,197 @@ impl Workspace {
 
         div()
             .flex()
-            .items_center()
+            .flex_col()
             .gap_2()
             .text_xs()
-            .child(div().text_color(rgb(0x6c7086)).child("Work in"))
             .child(
                 div()
                     .flex()
-                    .p_0p5()
-                    .rounded_lg()
-                    .bg(rgb(0x181825))
-                    .border_1()
-                    .border_color(rgb(0x313244))
-                    .child(option(
-                        "workdir-project",
-                        "Project folder",
-                        !in_worktree,
-                        false,
-                    ))
-                    .child(option(
-                        "workdir-worktree",
-                        "New worktree",
-                        in_worktree,
-                        true,
-                    )),
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_color(rgb(0x6c7086)).child("Work in"))
+                    .child(
+                        div()
+                            .flex()
+                            .p_0p5()
+                            .rounded_lg()
+                            .bg(rgb(0x181825))
+                            .border_1()
+                            .border_color(rgb(0x313244))
+                            .child(option(
+                                cx,
+                                "workdir-project",
+                                "Project folder",
+                                !in_worktree,
+                                false,
+                            ))
+                            .child(option(
+                                cx,
+                                "workdir-worktree",
+                                "New worktree",
+                                in_worktree,
+                                true,
+                            )),
+                    ),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_color(rgb(0x6c7086)).child("From"))
+                    .child(
+                        div()
+                            .id("worktree-source")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .when(source_editable, |this| {
+                                this.cursor_pointer()
+                                    .bg(rgb(0x181825))
+                                    .border_1()
+                                    .border_color(rgb(0x313244))
+                                    .text_color(rgb(0xcdd6f4))
+                                    .hover(|style| style.text_color(rgb(0x89b4fa)))
+                            })
+                            .when(!source_editable, |this| this.text_color(rgb(0x9399b2)))
+                            .child(match source_editable {
+                                true => format!("{} ▾", source.label()),
+                                false => source.label().to_string(),
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_worktree_menu(selection, window, cx)
+                            })),
+                    ),
+            )
+            .children(self.render_worktree_menu(selection, source, cx))
+    }
+
+    /// The source dropdown under the picker: the two fixed sources, then
+    /// the project's branches once fetched.
+    fn render_worktree_menu(
+        &self,
+        selection: Selection,
+        source: &WorktreeSource,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let branches = match &self.worktree_menu {
+            WorktreeMenu::Closed => return None,
+            WorktreeMenu::Loading(_) => vec![
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .text_color(rgb(0x6c7086))
+                    .child("Loading branches…")
+                    .into_any_element(),
+            ],
+            WorktreeMenu::Failed(err) => vec![
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .text_color(rgb(0xf38ba8))
+                    .child(format!("Could not list branches: {err}"))
+                    .into_any_element(),
+            ],
+            WorktreeMenu::Open(branches) => {
+                if branches.is_empty() {
+                    vec![
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_color(rgb(0x6c7086))
+                            .child("No branches")
+                            .into_any_element(),
+                    ]
+                } else {
+                    branches
+                        .iter()
+                        .map(|name| {
+                            let name = name.clone();
+                            let selected =
+                                matches!(source, WorktreeSource::Branch(chosen) if *chosen == name);
+                            div()
+                                .id(name.clone())
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(selected, |this| {
+                                    this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
+                                })
+                                .when(!selected, |this| {
+                                    this.text_color(rgb(0x9399b2)).hover(|style| {
+                                        style.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
+                                    })
+                                })
+                                .child(name.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_worktree_source(
+                                        selection,
+                                        WorktreeSource::Branch(name.clone()),
+                                        cx,
+                                    )
+                                }))
+                                .into_any_element()
+                        })
+                        .collect()
+                }
+            }
+        };
+
+        let choice = |cx: &mut Context<Self>,
+                      id: &'static str,
+                      label: &'static str,
+                      chosen: WorktreeSource| {
+            let active = *source == chosen;
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(rgb(0x313244)).text_color(rgb(0xcdd6f4))
+                })
+                .when(!active, |this| {
+                    this.text_color(rgb(0x9399b2))
+                        .hover(|style| style.text_color(rgb(0xcdd6f4)))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_worktree_source(selection, chosen.clone(), cx)
+                }))
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .id("worktree-menu")
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .p_1()
+                .rounded_lg()
+                .bg(rgb(0x181825))
+                .border_1()
+                .border_color(rgb(0x313244))
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .child(choice(
+                    cx,
+                    "worktree-source-origin",
+                    "origin (default branch)",
+                    WorktreeSource::Origin,
+                ))
+                .child(choice(
+                    cx,
+                    "worktree-source-checkout",
+                    "current checkout",
+                    WorktreeSource::Checkout,
+                ))
+                .children(branches)
+                .into_any_element(),
+        )
     }
 
     /// The Claude models offered in the picker, floating aliases first.

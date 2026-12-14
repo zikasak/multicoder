@@ -1,4 +1,5 @@
 mod claude;
+mod git;
 mod markdown;
 mod permissions;
 mod pi;
