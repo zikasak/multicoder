@@ -81,23 +81,22 @@ fn remove(removal: &Removal, root: &Path, projects: &[PathBuf]) -> Result<(), St
             .is_ok_and(|output| output.status.success())
     };
     // git's own removal also unregisters the worktree, so its branch is not
-    // left checked out; a folder git doesn't know is simply deleted.
-    let registered = worktree.join(".git").is_file();
-    if registered
-        && git(&[
-            "worktree".as_ref(),
-            "remove".as_ref(),
-            "--force".as_ref(),
-            worktree.as_os_str(),
-        ])
-    {
+    // left checked out. A registered worktree git can't remove is left for
+    // the user rather than deleted behind git's back.
+    let removed = git(&[
+        "worktree".as_ref(),
+        "remove".as_ref(),
+        "--force".as_ref(),
+        worktree.as_os_str(),
+    ]);
+    if removed {
         return Ok(());
     }
-    std::fs::remove_dir_all(&worktree).map_err(|err| err.to_string())?;
-    if registered {
-        git(&["worktree".as_ref(), "prune".as_ref()]);
+    if worktree.join(".git").is_file() {
+        return Err("git worktree remove failed".into());
     }
-    Ok(())
+    // A folder git never registered: nothing for git to clean up.
+    std::fs::remove_dir_all(&worktree).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

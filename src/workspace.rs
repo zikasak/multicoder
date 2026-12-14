@@ -1695,12 +1695,14 @@ impl Workspace {
                     &self.projects[selection.project].conversations[selection.conversation];
                 let detail = match &conversation.workdir {
                     Workdir::Worktree { path, .. } => format!(
-                        "Its history and its worktree at {}, including any uncommitted \
-                         changes there, will be deleted. The project folder is not touched.",
+                        "Its history will be deleted, and its worktree at {} removed with \
+                         `git worktree remove --force`, discarding any uncommitted changes \
+                         there. The project folder is not touched.\n\n\
+                         This is NOT reversible.",
                         display_path(path)
                     ),
                     Workdir::Project => "Its history will be deleted. The project folder \
-                                         is not touched."
+                                         is not touched.\n\nThis is NOT reversible."
                         .to_string(),
                 };
                 (format!("Delete “{}”?", conversation.title), detail)
@@ -1721,12 +1723,13 @@ impl Workspace {
                 );
                 if worktrees > 0 {
                     detail.push_str(&format!(
-                        ", with {worktrees} worktree{} and any uncommitted changes in them",
+                        ", and {worktrees} worktree{} removed with `git worktree remove \
+                         --force`, discarding any uncommitted changes in them",
                         if worktrees == 1 { "" } else { "s" }
                     ));
                 }
                 detail.push_str(&format!(
-                    ". The project folder {} stays on disk.",
+                    ". The project folder {} stays on disk.\n\nThis is NOT reversible.",
                     display_path(&project.path)
                 ));
                 (
