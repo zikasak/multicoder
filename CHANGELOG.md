@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0](https://github.com/zikasak/multicoder/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* add per-conversation tool approval permission modes ([697d88a](https://github.com/zikasak/multicoder/commit/697d88a90106061cf9dccda14c01599a70079cc5))
+* **claude:** decide tool approvals from the conversation's mode ([4f6d8ec](https://github.com/zikasak/multicoder/commit/4f6d8ec9543ac8b148ce7a59a8231fa97019af8f))
+* **permissions:** add per-conversation tool approval modes ([1c83216](https://github.com/zikasak/multicoder/commit/1c832165df9660b413f9fe7ab1c9539fb7f987e5))
+
+
+### Bug Fixes
+
+* **pi:** run model catalog probe in an app-owned folder ([35de324](https://github.com/zikasak/multicoder/commit/35de324638b8bd27d1079f2ce4da2fe2f79bbdd9))
+* **pi:** run model catalog probe in an app-owned folder ([fb6b331](https://github.com/zikasak/multicoder/commit/fb6b331b8550dc0175ce8c7b29f8e709c2afba53))
+
+
+### Performance Improvements
+
+* **store:** use wal journal with normal synchronous writes ([a9f662e](https://github.com/zikasak/multicoder/commit/a9f662e575125fd2e34b6831abbb22e31920d79b))
+* **store:** use wal journal with normal synchronous writes ([f83877d](https://github.com/zikasak/multicoder/commit/f83877d40cab02166041ef6a19319a5fd3239b3d))
+
 ## [0.2.0](https://github.com/zikasak/multicoder/compare/v0.1.1...v0.2.0) (2026-12-13)
 
 
