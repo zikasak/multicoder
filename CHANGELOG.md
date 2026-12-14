@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0](https://github.com/zikasak/multicoder/compare/v0.3.0...v0.4.0) (2026-12-14)
+
+
+### Features
+
+* **workspace:** create conversation worktrees on the first prompt ([c5b5513](https://github.com/zikasak/multicoder/commit/c5b55137136f3b503fd52d261fd76d332b1f8382))
+* **workspace:** create conversation worktrees on the first prompt ([39ce43b](https://github.com/zikasak/multicoder/commit/39ce43b7da452a6baf6e63842bf2743a73bbb474))
+
 ## [0.3.0](https://github.com/zikasak/multicoder/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 
