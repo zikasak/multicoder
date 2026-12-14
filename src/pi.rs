@@ -53,7 +53,7 @@ pub fn list_models() -> mpsc::UnboundedReceiver<Result<Vec<PiModel>, String>> {
 
 /// Asks the pi CLI for its model catalog on a transient RPC session.
 async fn fetch_models() -> Result<Vec<PiModel>, String> {
-    let workdir = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let workdir = probe_dir();
     let builder = PiCliBuilder::new()
         .no_session(true)
         .working_directory(workdir.as_path());
@@ -95,6 +95,15 @@ async fn fetch_models() -> Result<Vec<PiModel>, String> {
         .unwrap_or_default();
     let _ = client.shutdown().await;
     Ok(models)
+}
+
+/// An empty working directory for the catalog probe. Running pi in `~` made
+/// it scan privacy-protected folders and trigger macOS TCC prompts.
+fn probe_dir() -> PathBuf {
+    std::env::home_dir()
+        .map(|home| home.join(".multicoder").join("pi-probe"))
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// What a conversation's pi session streams back to the UI.
