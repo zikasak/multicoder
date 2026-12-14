@@ -64,5 +64,5 @@ The manifest starts at `0.0.0`, which release-please treats as "nothing released
 
 ## Conventions
 
-- Doc comments explain *why* (threading constraints, design trade-offs) and are thorough. Keep that style when editing.
+- Keep comments short and sparse. Comment only what the code can't say: the *why* behind a non-obvious choice (threading constraints, design trade-offs, platform quirks), in a sentence or two. Don't restate what the code does, narrate history, or enumerate edge cases the code already handles.
 - Commit messages and pull request titles follow Conventional Commits: `type(optional scope): description`. Use `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `chore`, `build` or `ci`; write the description in lowercase imperative mood with no trailing period (`feat(store): resume CLI sessions by id`, not `Added session resume`). A breaking change marks the type with `!` and adds a `BREAKING CHANGE:` footer. Pull requests here squash into one commit whose subject is the PR title, so the title has to read as a complete change on its own; the body carries the details. Scope is the area touched when one is obvious (`store`, `pi`, `claude`, `text-area`, `workspace`, `ci`), omitted otherwise.
