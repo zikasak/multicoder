@@ -97,19 +97,8 @@ async fn fetch_models() -> Result<Vec<PiModel>, String> {
     Ok(models)
 }
 
-/// The working directory for the catalog probe: an empty folder the app
-/// owns, `~/.multicoder/pi-probe`.
-///
-/// pi scans its working directory at startup for project resources
-/// (context files, `.pi/` config, skills). Running the probe in `~` made that
-/// scan walk into `~/Music`, `~/Documents`, `~/Downloads` and the other
-/// privacy-protected folders, and macOS attributes a child's file access to
-/// the app that spawned it, so opening the model picker raised a burst of
-/// TCC prompts naming MultiCoder. The catalog comes from pi's global config
-/// and providers, not the working directory, so an empty folder lists the
-/// same models. Falls back to the system temp dir when there is no home
-/// directory or the folder can't be created. With no home there is no
-/// writable place to anchor `.multicoder`; `/` would need root.
+/// An empty working directory for the catalog probe. Running pi in `~` made
+/// it scan privacy-protected folders and trigger macOS TCC prompts.
 fn probe_dir() -> PathBuf {
     std::env::home_dir()
         .map(|home| home.join(".multicoder").join("pi-probe"))
