@@ -8,6 +8,7 @@ mod store;
 mod text_area;
 mod updater;
 mod workspace;
+mod worktree;
 
 use gpui::{
     App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px,
