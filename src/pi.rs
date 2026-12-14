@@ -11,15 +11,30 @@
 //! conversation's id: a start after an app restart — or after the process
 //! died — resumes that id, so the agent picks up with the history it
 //! already has instead of beginning over.
+//!
+//! pi runs every tool unasked, so tool approvals come from a small extension
+//! the app loads into each session ([`PERMISSIONS_EXTENSION`]): it gates the
+//! calls the conversation's mode doesn't allow with `ctx.ui.confirm`, which
+//! RPC mode forwards as an `extension_ui_request`. Answering one means
+//! writing to pi's stdin without waiting for a command response, which
+//! [`PiRpcClient`] can't do, so sessions drive pi through [`PiProcess`].
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_codes::PiEvent as PiFrame;
-use pi_codes::{InputDisposition, PiCliBuilder, PiMessage, PiRpcClient, RpcCommand};
-use serde_json::Value;
+use pi_codes::{
+    InputDisposition, Mode, PiCliBuilder, PiMessage, PiRpcClient, RpcCommand, RpcResponse,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
+
+use crate::permissions::{self, ApprovalRequest, Permissions};
 
 // The provider and model a pi conversation runs on come from the CLI's
 // catalog via the picker; nothing is pinned in code, so a conversation with
@@ -114,6 +129,8 @@ pub enum PiEvent {
     TurnStart,
     /// Incremental assistant text for the turn in progress.
     Delta(String),
+    /// A tool call waits for the user; answer with [`PiSession::answer`].
+    Approval(ApprovalRequest),
     /// The CLI finished the turn with its `agent_end` event.
     TurnDone,
     /// The session could not carry the turn; the UI shows this as an error.
@@ -127,6 +144,15 @@ pub struct PiSession {
     /// Matches streamed events back to the conversation that owns them.
     pub id: usize,
     commands: mpsc::UnboundedSender<Command>,
+    /// Approval answers bypass the command queue: the turn waiting on one
+    /// is what the queued commands wait behind.
+    answers: mpsc::UnboundedSender<Answer>,
+}
+
+/// The user's verdict on an [`ApprovalRequest`], by its id.
+struct Answer {
+    id: String,
+    allow: bool,
 }
 
 /// What the UI asks of a running session. Both kinds share one channel so
@@ -135,15 +161,31 @@ pub struct PiSession {
 /// turn already underway.
 enum Command {
     Prompt(String),
-    AllowEdits(bool),
+    Permissions(Permissions),
 }
 
-/// pi's file-writing tools, which the conversation's edit switch gates. pi
-/// has no approval prompt of its own — its tools always run — so the
-/// switch works on the tool set instead: off excludes them, on adds them
-/// back to the tools the session would run with.
-const EDIT_TOOLS: &str = "edit,write";
+/// Builds before permission modes excluded pi's file-writing tools from
+/// sessions that couldn't edit, and a resumed session starts from the tools
+/// it last had, so every start adds them back explicitly.
 const EDIT_TOOLS_ADDED: &str = "+edit,+write";
+
+/// The permission gate loaded into every session; see the module docs.
+const PERMISSIONS_EXTENSION: &str = include_str!("pi_permissions.ts");
+
+/// Writes [`PERMISSIONS_EXTENSION`] where pi can load it from, refreshing a
+/// copy an older build left behind.
+fn permissions_extension_path() -> Result<PathBuf, String> {
+    let dir = std::env::home_dir()
+        .map(|home| home.join(".multicoder").join("pi"))
+        .unwrap_or_else(|| std::env::temp_dir().join("multicoder-pi"));
+    let path = dir.join("permissions.ts");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(PERMISSIONS_EXTENSION) {
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, PERMISSIONS_EXTENSION))
+            .map_err(|err| format!("pi couldn't start: can't write {}: {err}", path.display()))?;
+    }
+    Ok(path)
+}
 
 impl PiSession {
     /// Starts a session whose agent works in `workdir`, at the given pi
@@ -157,20 +199,21 @@ impl PiSession {
     /// does when it continues after a restart — and creates it otherwise,
     /// persisting the transcript under it for later resumes.
     ///
-    /// `allow_edits` is the conversation's edit switch: off, the agent runs
-    /// without pi's `edit` and `write` tools.
+    /// `permissions` is the conversation's mode, enforced by the
+    /// session's permission extension.
     pub fn start(
         workdir: &Path,
         provider: Option<&str>,
         model: Option<&str>,
         thinking: &str,
         session_id: &str,
-        allow_edits: bool,
+        permissions: Permissions,
     ) -> (Self, mpsc::UnboundedReceiver<PiEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (answers_tx, answers_rx) = mpsc::unbounded_channel();
         let workdir = workdir.to_path_buf();
         let provider = provider.map(str::to_string);
         let model = model.map(str::to_string);
@@ -182,13 +225,19 @@ impl PiSession {
             model,
             thinking,
             session_id,
-            allow_edits,
+            permissions,
         };
-        runtime().spawn(run_session(run, prompts_rx, events_tx));
+        let channels = Channels {
+            commands: prompts_rx,
+            answers: answers_rx,
+            events: events_tx,
+        };
+        runtime().spawn(run_session(run, channels));
         (
             Self {
                 id,
                 commands: prompts_tx,
+                answers: answers_tx,
             },
             events_rx,
         )
@@ -200,13 +249,28 @@ impl PiSession {
         let _ = self.commands.send(Command::Prompt(text.to_string()));
     }
 
-    /// Flips the conversation's edit switch. pi fixes its tool set at
-    /// spawn, so a change stops the running process once the turn in
+    /// Changes the conversation's permission mode. The extension reads it
+    /// at spawn, so a change stops the running process once the turn in
     /// progress ends; the next prompt respawns it on the same session id,
-    /// so the history carries over under the new tool set.
-    pub fn set_allow_edits(&self, allow: bool) {
-        let _ = self.commands.send(Command::AllowEdits(allow));
+    /// so the history carries over under the new mode.
+    pub fn set_permissions(&self, permissions: Permissions) {
+        let _ = self.commands.send(Command::Permissions(permissions));
     }
+
+    /// Allows or denies the tool call behind a [`PiEvent::Approval`].
+    pub fn answer(&self, id: &str, allow: bool) {
+        let _ = self.answers.send(Answer {
+            id: id.to_string(),
+            allow,
+        });
+    }
+}
+
+/// The session task's ends of the UI's channels.
+struct Channels {
+    commands: mpsc::UnboundedReceiver<Command>,
+    answers: mpsc::UnboundedReceiver<Answer>,
+    events: mpsc::UnboundedSender<PiEvent>,
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -239,14 +303,14 @@ enum Turn {
 
 /// What a pi session runs as: the folder its agent works in, the model
 /// that drives it, the session id its transcript persists under, and
-/// whether its agent may edit files.
+/// what its agent may do unasked.
 struct PiRun {
     workdir: PathBuf,
     provider: Option<String>,
     model: Option<String>,
     thinking: String,
     session_id: String,
-    allow_edits: bool,
+    permissions: Permissions,
 }
 
 impl PiRun {
@@ -254,58 +318,155 @@ impl PiRun {
     /// the session on disk under that id, so a spawn after an app restart —
     /// or after the process died — resumes the conversation's history
     /// instead of beginning over.
-    async fn start_client(&self) -> Result<PiRpcClient, String> {
+    async fn start_client(&self) -> Result<PiProcess, String> {
         if !self.workdir.exists() {
             return Err(format!(
                 "pi couldn't start: the folder {} doesn't exist.",
                 self.workdir.display()
             ));
         }
+        let extension = permissions_extension_path()?;
         let mut builder = PiCliBuilder::new()
             .thinking(&self.thinking)
             .working_directory(&self.workdir)
-            .session_id(&self.session_id);
-        // A resumed session starts from the tools it last had active, so
-        // allowing edits adds the tools back explicitly rather than relying
-        // on the defaults.
-        builder = if self.allow_edits {
-            builder.tools(EDIT_TOOLS_ADDED)
-        } else {
-            builder.exclude_tools(EDIT_TOOLS)
-        };
+            .session_id(&self.session_id)
+            .tools(EDIT_TOOLS_ADDED)
+            .extra_args([std::ffi::OsString::from("-e"), extension.into_os_string()]);
         // Without a chosen pair the CLI resolves its own default model.
         if let (Some(provider), Some(model)) = (self.provider.as_deref(), self.model.as_deref()) {
             builder = builder.provider(provider).model(model);
         }
-        match PiRpcClient::spawn(builder).await {
-            Ok(client) => Ok(client),
-            Err(err) => Err(format!("pi couldn't start: {err}")),
+        PiProcess::spawn(builder, self.permissions)
+            .map_err(|err| format!("pi couldn't start: {err}"))
+    }
+}
+
+/// A running `pi --mode rpc` process, read and written line by line.
+struct PiProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    /// Frames that arrived while a command waited for its response.
+    pending: VecDeque<Value>,
+    next_id: u64,
+}
+
+impl PiProcess {
+    fn spawn(builder: PiCliBuilder, permissions: Permissions) -> std::io::Result<Self> {
+        let builder = builder.mode(Mode::Rpc);
+        let mut command = tokio::process::Command::new("pi");
+        if let Some(dir) = builder.get_working_directory() {
+            command.current_dir(dir);
         }
+        let mut child = command
+            .args(builder.assembled_args())
+            .env("MULTICODER_PERMISSIONS", permissions.as_str())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        Ok(Self {
+            child,
+            stdin,
+            // tokio splits lines on `\n` only, as the RPC framing requires.
+            stdout: BufReader::new(stdout).lines(),
+            pending: VecDeque::new(),
+            next_id: 0,
+        })
+    }
+
+    async fn write(&mut self, record: &Value) -> Result<(), String> {
+        let line = format!("{record}\n");
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|err| err.to_string())?;
+        self.stdin.flush().await.map_err(|err| err.to_string())
+    }
+
+    async fn read(&mut self) -> Result<Option<Value>, String> {
+        loop {
+            let Some(line) = self
+                .stdout
+                .next_line()
+                .await
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(None);
+            };
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() {
+                continue;
+            }
+            return serde_json::from_str(line)
+                .map(Some)
+                .map_err(|err| format!("unreadable output from pi: {err}"));
+        }
+    }
+
+    /// Sends `command` and waits for its response, keeping the frames that
+    /// arrive in between for [`next_frame`](Self::next_frame).
+    async fn request(&mut self, command: RpcCommand) -> Result<RpcResponse, String> {
+        self.next_id += 1;
+        let id = format!("multicoder-{}", self.next_id);
+        let mut record = serde_json::to_value(&command).map_err(|err| err.to_string())?;
+        record["id"] = Value::String(id.clone());
+        self.write(&record).await?;
+        loop {
+            let Some(value) = self.read().await? else {
+                return Err("the pi process exited".into());
+            };
+            if value.get("type").and_then(Value::as_str) == Some("response")
+                && value.get("id").and_then(Value::as_str) == Some(&id)
+            {
+                return serde_json::from_value(value).map_err(|err| err.to_string());
+            }
+            self.pending.push_back(value);
+        }
+    }
+
+    /// The next streamed frame, or `None` once pi exits.
+    async fn next_frame(&mut self) -> Result<Option<PiFrame>, String> {
+        let value = match self.pending.pop_front() {
+            Some(value) => value,
+            None => match self.read().await? {
+                Some(value) => value,
+                None => return Ok(None),
+            },
+        };
+        PiFrame::from_value(value)
+            .map(Some)
+            .map_err(|err| format!("unreadable output from pi: {err}"))
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.child.kill().await;
     }
 }
 
 /// Owns the session's CLI process for the conversation's lifetime. Ends —
 /// and takes the process down with it — when the UI drops the conversation,
 /// closing the prompt channel.
-async fn run_session(
-    mut run: PiRun,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    events: mpsc::UnboundedSender<PiEvent>,
-) {
+async fn run_session(mut run: PiRun, mut channels: Channels) {
     // The conversation's live pi process, kept between prompts so the
     // session's history carries over. The next prompt spawns a fresh one —
     // resuming the same persisted session — when this is `None`: after a
     // crash, a failed start, or a turn that broke.
-    let mut client: Option<PiRpcClient> = None;
-    while let Some(command) = commands.recv().await {
+    let mut client: Option<PiProcess> = None;
+    while let Some(command) = channels.commands.recv().await {
         match command {
-            Command::Prompt(prompt) => answer_prompt(&mut client, &run, &prompt, &events).await,
-            Command::AllowEdits(allow) => {
-                if allow != run.allow_edits {
-                    run.allow_edits = allow;
-                    // The tool set is a spawn flag: stop the process so the
-                    // next prompt respawns — on the same session — with the
-                    // new one.
+            Command::Prompt(prompt) => {
+                answer_prompt(&mut client, &run, &prompt, &mut channels).await
+            }
+            Command::Permissions(permissions) => {
+                if permissions != run.permissions {
+                    run.permissions = permissions;
+                    // The mode is fixed at spawn: stop the process so the
+                    // next prompt respawns — on the same session — under
+                    // the new one.
                     if let Some(client) = client.take() {
                         let _ = client.shutdown().await;
                     }
@@ -325,10 +486,10 @@ async fn run_session(
 /// breaking is left failed instead, so partial answers aren't delivered
 /// twice.
 async fn answer_prompt(
-    client: &mut Option<PiRpcClient>,
+    client: &mut Option<PiProcess>,
     run: &PiRun,
     prompt: &str,
-    events: &mpsc::UnboundedSender<PiEvent>,
+    channels: &mut Channels,
 ) {
     for attempt in 0..=1 {
         let mut turn_client = match client.take() {
@@ -336,12 +497,12 @@ async fn answer_prompt(
             None => match run.start_client().await {
                 Ok(client) => client,
                 Err(err) => {
-                    let _ = events.send(PiEvent::Failed(err));
+                    let _ = channels.events.send(PiEvent::Failed(err));
                     return;
                 }
             },
         };
-        match run_turn(&mut turn_client, prompt, events).await {
+        match run_turn(&mut turn_client, prompt, channels).await {
             Turn::Done => {
                 *client = Some(turn_client);
                 return;
@@ -352,12 +513,12 @@ async fn answer_prompt(
                 // retry once on a fresh process.
                 drop(turn_client);
                 if attempt == 1 {
-                    let _ = events.send(PiEvent::Failed(err));
+                    let _ = channels.events.send(PiEvent::Failed(err));
                     return;
                 }
             }
             Turn::Broken(err) => {
-                let _ = events.send(PiEvent::Failed(err));
+                let _ = channels.events.send(PiEvent::Failed(err));
                 // turn_client drops here and its `Drop` kills the CLI.
                 return;
             }
@@ -371,11 +532,7 @@ async fn answer_prompt(
 /// incremental `text_delta`. Tool activity is not shown yet. Provider
 /// failures arrive as an assistant message with stop reason `error` —
 /// reported, then the run is read to its end like any other.
-async fn run_turn(
-    client: &mut PiRpcClient,
-    prompt: &str,
-    events: &mpsc::UnboundedSender<PiEvent>,
-) -> Turn {
+async fn run_turn(client: &mut PiProcess, prompt: &str, channels: &mut Channels) -> Turn {
     let ack = match client
         .request(RpcCommand::Prompt {
             id: None,
@@ -397,12 +554,12 @@ async fn run_turn(
     // An extension consumed the input: no run started, so there is no
     // `agent_end` to wait for.
     if ack.disposition() == Some(InputDisposition::Handled) {
-        let _ = events.send(PiEvent::TurnDone);
+        let _ = channels.events.send(PiEvent::TurnDone);
         return Turn::Done;
     }
-    let _ = events.send(PiEvent::TurnStart);
+    let _ = channels.events.send(PiEvent::TurnStart);
     loop {
-        match client.next_event().await {
+        match client.next_frame().await {
             Ok(Some(PiFrame::MessageUpdate {
                 assistant_message_event,
                 ..
@@ -413,7 +570,7 @@ async fn run_turn(
                         .get("delta")
                         .and_then(|d| d.as_str())
                 {
-                    let _ = events.send(PiEvent::Delta(delta.to_string()));
+                    let _ = channels.events.send(PiEvent::Delta(delta.to_string()));
                 }
             }
             Ok(Some(PiFrame::MessageEnd { message })) => {
@@ -425,7 +582,7 @@ async fn run_turn(
                 } = message.as_ref()
                     && stop_reason == "error"
                 {
-                    let _ = events.send(PiEvent::Failed(format!(
+                    let _ = channels.events.send(PiEvent::Failed(format!(
                         "pi hit an error: {}",
                         extra
                             .get("errorMessage")
@@ -434,8 +591,16 @@ async fn run_turn(
                     )));
                 }
             }
+            Ok(Some(PiFrame::Unknown {
+                event_type,
+                payload,
+            })) if event_type == "extension_ui_request" => {
+                if let Err(err) = answer_ui_request(client, &payload, channels).await {
+                    return Turn::Broken(format!("pi stopped answering: {err}"));
+                }
+            }
             Ok(Some(PiFrame::AgentEnd { .. })) => {
-                let _ = events.send(PiEvent::TurnDone);
+                let _ = channels.events.send(PiEvent::TurnDone);
                 return Turn::Done;
             }
             Ok(Some(_)) => {}
@@ -445,6 +610,50 @@ async fn run_turn(
             }
         }
     }
+}
+
+/// Answers one extension dialog. A `confirm` — the permission extension's,
+/// or any other extension's — goes to the user as an approval; the other
+/// dialogs have no UI here and are cancelled so the extension doesn't hang.
+async fn answer_ui_request(
+    client: &mut PiProcess,
+    request: &Value,
+    channels: &mut Channels,
+) -> Result<(), String> {
+    let Some(id) = request.get("id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or_default();
+    let response = match text("method") {
+        "confirm" => {
+            let approval = ApprovalRequest {
+                id: id.to_string(),
+                title: text("title").to_string(),
+                detail: permissions::truncate(text("message")),
+            };
+            let _ = channels.events.send(PiEvent::Approval(approval));
+            let allow = await_answer(&mut channels.answers, id).await;
+            json!({"type": "extension_ui_response", "id": id, "confirmed": allow})
+        }
+        "select" | "input" | "editor" => {
+            json!({"type": "extension_ui_response", "id": id, "cancelled": true})
+        }
+        // Notifications and status updates expect no answer.
+        _ => return Ok(()),
+    };
+    client.write(&response).await
+}
+
+/// Waits for the user's answer to approval `id`. Answers to requests that
+/// are no longer pending are dropped; a closed channel — the conversation
+/// went away — denies.
+async fn await_answer(answers: &mut mpsc::UnboundedReceiver<Answer>, id: &str) -> bool {
+    while let Some(answer) = answers.recv().await {
+        if answer.id == id {
+            return answer.allow;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -460,11 +669,24 @@ mod tests {
         events: &mut mpsc::UnboundedReceiver<PiEvent>,
         prompt: &str,
     ) -> (String, bool, Option<String>) {
+        let (text, done, failed, _) = answer_one_turn_deciding(session, events, prompt, false);
+        (text, done, failed)
+    }
+
+    /// Like [`answer_one_turn`], answering every approval with `allow` and
+    /// also returning the approvals the turn asked for.
+    fn answer_one_turn_deciding(
+        session: &PiSession,
+        events: &mut mpsc::UnboundedReceiver<PiEvent>,
+        prompt: &str,
+        allow: bool,
+    ) -> (String, bool, Option<String>, Vec<ApprovalRequest>) {
         session.send(prompt);
         runtime().block_on(async {
             let mut text = String::new();
             let mut done = false;
             let mut failed = None;
+            let mut approvals = Vec::new();
             while let Some(event) = events.recv().await {
                 match event {
                     PiEvent::Delta(delta) => text.push_str(&delta),
@@ -477,10 +699,87 @@ mod tests {
                         break;
                     }
                     PiEvent::TurnStart => {}
+                    PiEvent::Approval(request) => {
+                        session.answer(&request.id, allow);
+                        approvals.push(request);
+                    }
                 }
             }
-            (text, done, failed)
+            (text, done, failed, approvals)
         })
+    }
+
+    /// Live test: a supervised session asks before running a command, and a
+    /// denial keeps the command from running; under allow-edits a file write
+    /// goes through unasked. Walks the catalog like the smoke test, since
+    /// which model works depends on the machine. Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn approvals_follow_the_permission_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-pi-approval-test-{}",
+            std::process::id()
+        ));
+        let models = runtime()
+            .block_on(list_models().recv())
+            .expect("the model list closed without a result")
+            .expect("list_models failed");
+
+        let mut problems = Vec::new();
+        for model in models.iter().take(8) {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let start = |permissions| {
+                PiSession::start(
+                    &dir,
+                    Some(&model.provider),
+                    Some(&model.id),
+                    "off",
+                    &Uuid::new_v4().to_string(),
+                    permissions,
+                )
+            };
+
+            let (session, mut events) = start(Permissions::Supervised);
+            let (_, done, failed, approvals) = answer_one_turn_deciding(
+                &session,
+                &mut events,
+                "Use the bash tool to run exactly: touch denied.txt",
+                false,
+            );
+            drop(session);
+            if !done
+                || !approvals
+                    .iter()
+                    .any(|a| a.detail.contains("touch denied.txt"))
+            {
+                problems.push(format!("{}: no approval asked ({failed:?})", model.id));
+                continue;
+            }
+            assert!(!dir.join("denied.txt").exists(), "a denied command ran");
+
+            let (session, mut events) = start(Permissions::AllowEdits);
+            let (_, done, failed, approvals) = answer_one_turn_deciding(
+                &session,
+                &mut events,
+                "Use the write tool to create notes.txt containing the word hello.",
+                false,
+            );
+            drop(session);
+            if !done || !dir.join("notes.txt").exists() {
+                problems.push(format!("{}: the edit didn't run ({failed:?})", model.id));
+                continue;
+            }
+            assert!(approvals.is_empty(), "an edit asked first: {approvals:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!(
+            "no catalog model completed the check:\n{}",
+            problems.join("\n")
+        );
     }
 
     /// Live smoke test: drives one real turn against the installed pi CLI
@@ -509,7 +808,7 @@ mod tests {
                 Some(&model.id),
                 "off",
                 &Uuid::new_v4().to_string(),
-                false,
+                Permissions::Supervised,
             );
             let (text, done, failed) =
                 answer_one_turn(&session, &mut events, "Reply with exactly one word: pong");
@@ -560,7 +859,7 @@ mod tests {
                 Some(&model.id),
                 "off",
                 &session_id,
-                false,
+                Permissions::Supervised,
             );
             let (_first, done, failed) = answer_one_turn(
                 &session,
@@ -585,7 +884,7 @@ mod tests {
                 Some(&model.id),
                 "off",
                 &session_id,
-                false,
+                Permissions::Supervised,
             );
             let (resumed, done, failed) = answer_one_turn(
                 &session,

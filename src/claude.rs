@@ -15,6 +15,15 @@
 //! app restart — or after the process died mid-conversation — resumes the
 //! id instead of beginning over, so the agent picks up with the history it
 //! already has.
+//!
+//! Tool approvals follow the conversation's mode, not the user's Claude
+//! permission rules: an allow rule would skip a prompt the mode requires, and
+//! an ask rule would prompt where it requires none. So the app decides every
+//! call itself ([`verdict`]) and makes the CLI carry that out: a `PreToolUse`
+//! hook answers each call allow or ask — a hook's ask overrides allow rules —
+//! and every prompt the CLI then raises arrives as a `can_use_tool` request,
+//! which the app passes to the user as [`ClaudeEvent::Approval`] only when
+//! its verdict is ask. Deny rules still apply in every mode.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -22,10 +31,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use claude_codes::io::{ContentDelta, StreamEvent};
 use claude_codes::{
-    AsyncClient, ClaudeCliBuilder, ClaudeModel, ClaudeOutput, EffortLevel, PermissionMode,
+    AsyncClient, ClaudeCliBuilder, ClaudeInput, ClaudeModel, ClaudeOutput, ControlRequest,
+    ControlRequestPayload, ControlResponse, ControlResponsePayload, EffortLevel, InitializeRequest,
+    PermissionMode,
 };
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+use crate::permissions::{self, ApprovalRequest, Permissions};
 
 /// What a conversation's Claude session streams back to the UI.
 #[derive(Debug)]
@@ -35,6 +49,8 @@ pub enum ClaudeEvent {
     TurnStart,
     /// Incremental assistant text for the turn in progress.
     Delta(String),
+    /// A tool call waits for the user; answer with [`ClaudeSession::answer`].
+    Approval(ApprovalRequest),
     /// The CLI finished the turn with its `result` frame.
     TurnDone,
     /// The session could not carry the turn; the UI shows this as an error.
@@ -48,6 +64,15 @@ pub struct ClaudeSession {
     /// Matches streamed events back to the conversation that owns them.
     pub id: usize,
     commands: mpsc::UnboundedSender<Command>,
+    /// Approval answers bypass the command queue: the turn waiting on one
+    /// is what the queued commands wait behind.
+    answers: mpsc::UnboundedSender<Answer>,
+}
+
+/// The user's verdict on an [`ApprovalRequest`], by its id.
+struct Answer {
+    id: String,
+    allow: bool,
 }
 
 /// What the UI asks of a running session. Both kinds share one channel so
@@ -56,23 +81,85 @@ pub struct ClaudeSession {
 /// turn already underway.
 enum Command {
     Prompt(String),
-    AllowEdits(bool),
+    Permissions(Permissions),
 }
 
-/// The CLI permission mode for the conversation's edit switch. With edits
-/// allowed the CLI accepts file edits without asking; otherwise it runs in
-/// its default mode, where — with no permission prompt wired up in
-/// stream-json mode — every edit request is denied, so the agent can read
-/// and answer but not change files. The mode is passed explicitly either
-/// way, so a `defaultMode` in the user's Claude settings can't silently
-/// grant more than the switch shows.
-fn permission_mode(allow_edits: bool) -> PermissionMode {
-    if allow_edits {
-        PermissionMode::AcceptEdits
-    } else {
-        PermissionMode::Default
+/// The CLI permission mode closest to the conversation's mode, so the CLI's
+/// own checks agree with [`verdict`] as far as they reach. Passed
+/// explicitly, so a `defaultMode` in the user's Claude settings doesn't
+/// apply either.
+fn permission_mode(permissions: Permissions) -> PermissionMode {
+    match permissions {
+        Permissions::Supervised => PermissionMode::Default,
+        Permissions::AllowEdits => PermissionMode::AcceptEdits,
+        Permissions::FullAccess => PermissionMode::BypassPermissions,
     }
 }
+
+/// Claude Code tools that only read, or only reach other tools that are
+/// checked on their own (`Task` and `Agent` run subagents whose calls come
+/// through the same hook).
+const READ_TOOLS: &[&str] = &[
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+    "NotebookRead",
+    "TodoWrite",
+    "Task",
+    "Agent",
+    "ToolSearch",
+    "BashOutput",
+    "TaskOutput",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+];
+
+/// Claude Code tools that edit files, with the input field naming the file.
+const EDIT_TOOLS: &[(&str, &str)] = &[
+    ("Edit", "file_path"),
+    ("MultiEdit", "file_path"),
+    ("Write", "file_path"),
+    ("NotebookEdit", "notebook_path"),
+];
+
+/// Whether a tool call may run unasked under the conversation's mode.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Allow,
+    Ask,
+}
+
+/// Decides a tool call by the conversation's mode alone. Allowed edits are
+/// limited to files inside `workdir`, as Claude's own accept-edits mode
+/// limits them.
+fn verdict(permissions: Permissions, tool: &str, input: &Value, workdir: &Path) -> Verdict {
+    if permissions == Permissions::FullAccess || READ_TOOLS.contains(&tool) {
+        return Verdict::Allow;
+    }
+    if permissions == Permissions::AllowEdits
+        && let Some((_, field)) = EDIT_TOOLS.iter().find(|(name, _)| *name == tool)
+        && let Some(path) = input.get(*field).and_then(Value::as_str)
+        && is_inside(Path::new(path), workdir)
+    {
+        return Verdict::Allow;
+    }
+    Verdict::Ask
+}
+
+/// Whether absolute `path` lies inside `dir`, also through `dir`'s
+/// canonical form (`/tmp` is `/private/tmp` on macOS). Paths that climb
+/// with `..` never count.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    path.starts_with(dir) || dir.canonicalize().is_ok_and(|dir| path.starts_with(dir))
+}
+
+/// The id the session's `PreToolUse` hook is registered under.
+const PRE_TOOL_USE_HOOK: &str = "multicoder-pre-tool-use";
 
 impl ClaudeSession {
     /// Starts a session whose agent works in `workdir` on the given model
@@ -84,7 +171,7 @@ impl ClaudeSession {
     /// `resume`, the CLI restores the transcript it persisted for that id —
     /// what a conversation does when it continues after a restart — and
     /// without it the id starts a fresh session, pinned so later starts can
-    /// resume it. `allow_edits` is the conversation's edit switch; see
+    /// resume it. `permissions` is the conversation's mode; see
     /// [`permission_mode`].
     pub fn start(
         workdir: &Path,
@@ -92,24 +179,31 @@ impl ClaudeSession {
         effort: Option<EffortLevel>,
         session_id: Uuid,
         resume: bool,
-        allow_edits: bool,
+        permissions: Permissions,
     ) -> (Self, mpsc::UnboundedReceiver<ClaudeEvent>) {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (answers_tx, answers_rx) = mpsc::unbounded_channel();
         let workdir = workdir.to_path_buf();
         let run = ClaudeRun {
             workdir,
             model,
             effort,
-            allow_edits,
+            permissions,
         };
-        runtime().spawn(run_session(run, session_id, resume, prompts_rx, events_tx));
+        let channels = Channels {
+            commands: prompts_rx,
+            answers: answers_rx,
+            events: events_tx,
+        };
+        runtime().spawn(run_session(run, session_id, resume, channels));
         (
             Self {
                 id,
                 commands: prompts_tx,
+                answers: answers_tx,
             },
             events_rx,
         )
@@ -121,13 +215,28 @@ impl ClaudeSession {
         let _ = self.commands.send(Command::Prompt(text.to_string()));
     }
 
-    /// Flips the conversation's edit switch. The CLI fixes its permission
-    /// mode at spawn, so a change stops the running process once the turn
-    /// in progress ends; the next prompt respawns it, resuming the same
-    /// session under the new mode, so the history carries over.
-    pub fn set_allow_edits(&self, allow: bool) {
-        let _ = self.commands.send(Command::AllowEdits(allow));
+    /// Changes the conversation's permission mode. The CLI fixes its
+    /// permission mode at spawn, so a change stops the running process once
+    /// the turn in progress ends; the next prompt respawns it, resuming the
+    /// same session under the new mode, so the history carries over.
+    pub fn set_permissions(&self, permissions: Permissions) {
+        let _ = self.commands.send(Command::Permissions(permissions));
     }
+
+    /// Allows or denies the tool call behind an [`ClaudeEvent::Approval`].
+    pub fn answer(&self, id: &str, allow: bool) {
+        let _ = self.answers.send(Answer {
+            id: id.to_string(),
+            allow,
+        });
+    }
+}
+
+/// The session task's ends of the UI's channels.
+struct Channels {
+    commands: mpsc::UnboundedReceiver<Command>,
+    answers: mpsc::UnboundedReceiver<Answer>,
+    events: mpsc::UnboundedSender<ClaudeEvent>,
 }
 
 /// What a Claude session spawns its CLI with.
@@ -135,7 +244,7 @@ struct ClaudeRun {
     workdir: PathBuf,
     model: ClaudeModel,
     effort: Option<EffortLevel>,
-    allow_edits: bool,
+    permissions: Permissions,
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -156,13 +265,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// Owns the session's CLI process for the conversation's lifetime. Ends —
 /// and takes the process down with it — when the UI drops the conversation,
 /// closing the prompt channel.
-async fn run_session(
-    mut run: ClaudeRun,
-    session_id: Uuid,
-    resume: bool,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    events: mpsc::UnboundedSender<ClaudeEvent>,
-) {
+async fn run_session(mut run: ClaudeRun, session_id: Uuid, resume: bool, mut channels: Channels) {
     let mut session: Option<(AsyncClient, Uuid)> = None;
     // The session the next start should run: the caller's choice for the
     // first start, and — once one has succeeded — the same id resuming, so
@@ -170,12 +273,12 @@ async fn run_session(
     // of a blank one. `None` after a failed start, so the next prompt
     // begins a fresh session rather than retrying a broken one.
     let mut next_start = Some((session_id, resume));
-    while let Some(command) = commands.recv().await {
+    while let Some(command) = channels.commands.recv().await {
         let prompt = match command {
             Command::Prompt(prompt) => prompt,
-            Command::AllowEdits(allow) => {
-                if allow != run.allow_edits {
-                    run.allow_edits = allow;
+            Command::Permissions(permissions) => {
+                if permissions != run.permissions {
+                    run.permissions = permissions;
                     // The mode is a spawn flag: stop the process so the
                     // next prompt respawns — resuming the same session —
                     // under the new one.
@@ -202,7 +305,7 @@ async fn run_session(
                 }
                 Err(err) => {
                     next_start = None;
-                    let _ = events.send(ClaudeEvent::Failed(err));
+                    let _ = channels.events.send(ClaudeEvent::Failed(err));
                     continue;
                 }
             }
@@ -210,8 +313,8 @@ async fn run_session(
             session.take().expect("checked above")
         };
 
-        let _ = events.send(ClaudeEvent::TurnStart);
-        let healthy = run_turn(&mut client, session_uuid, &prompt, &events).await;
+        let _ = channels.events.send(ClaudeEvent::TurnStart);
+        let healthy = run_turn(&mut client, session_uuid, &prompt, &run, &mut channels).await;
         if healthy {
             session = Some((client, session_uuid));
         }
@@ -242,7 +345,8 @@ async fn start_client(
         .working_directory(workdir)
         .include_partial_messages(true)
         .model(run.model.cli_arg())
-        .permission_mode(permission_mode(run.allow_edits));
+        .permission_mode(permission_mode(run.permissions))
+        .permission_prompt_tool("stdio");
     if resume {
         builder = builder.resume(Some(session_id.to_string()));
     } else {
@@ -251,9 +355,47 @@ async fn start_client(
     if let Some(level) = &run.effort {
         builder = builder.effort(level.clone());
     }
-    match AsyncClient::from_builder(builder).await {
-        Ok(client) => Ok((client, session_id)),
-        Err(err) => Err(format!("Claude couldn't start: {err}")),
+    let mut client = AsyncClient::from_builder(builder)
+        .await
+        .map_err(|err| format!("Claude couldn't start: {err}"))?;
+    initialize(&mut client)
+        .await
+        .map_err(|err| format!("Claude couldn't start: {err}"))?;
+    Ok((client, session_id))
+}
+
+/// The control protocol handshake, registering the `PreToolUse` hook for
+/// every tool. `AsyncClient::enable_tool_approval` does the same handshake
+/// but can't register hooks.
+async fn initialize(client: &mut AsyncClient) -> Result<(), String> {
+    let request_id = format!("init-{}", Uuid::new_v4());
+    let hooks = json!({
+        "PreToolUse": [{"matcher": null, "hookCallbackIds": [PRE_TOOL_USE_HOOK]}],
+    });
+    client
+        .send(&ClaudeInput::ControlRequest(ControlRequest {
+            request_id: request_id.clone(),
+            request: ControlRequestPayload::Initialize(InitializeRequest { hooks: Some(hooks) }),
+        }))
+        .await
+        .map_err(|err| err.to_string())?;
+    loop {
+        if let ClaudeOutput::ControlResponse(response) =
+            client.receive().await.map_err(|err| err.to_string())?
+        {
+            match response.response {
+                ControlResponsePayload::Success { request_id: id, .. } if id == request_id => {
+                    return Ok(());
+                }
+                ControlResponsePayload::Error {
+                    request_id: id,
+                    error,
+                } if id == request_id => {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -268,24 +410,71 @@ async fn run_turn(
     client: &mut AsyncClient,
     session_uuid: Uuid,
     prompt: &str,
-    events: &mpsc::UnboundedSender<ClaudeEvent>,
+    run: &ClaudeRun,
+    channels: &mut Channels,
 ) -> bool {
-    let mut stream = match client.query_stream_with_session(prompt, session_uuid).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            let _ = events.send(ClaudeEvent::Failed(format!(
-                "Claude couldn't answer: {err}"
-            )));
-            return false;
-        }
-    };
-    while let Some(output) = stream.next().await {
-        match output {
+    let events = &channels.events;
+    if let Err(err) = client
+        .send(&ClaudeInput::user_message(prompt, session_uuid))
+        .await
+    {
+        let _ = events.send(ClaudeEvent::Failed(format!(
+            "Claude couldn't answer: {err}"
+        )));
+        return false;
+    }
+    loop {
+        match client.receive().await {
             Ok(ClaudeOutput::StreamEvent(frame)) => {
-                if let StreamEvent::ContentBlockDelta(delta) = &frame.event {
-                    if let ContentDelta::Text(text) = &delta.delta {
-                        let _ = events.send(ClaudeEvent::Delta(text.text.clone()));
+                if let StreamEvent::ContentBlockDelta(delta) = &frame.event
+                    && let ContentDelta::Text(text) = &delta.delta
+                {
+                    let _ = events.send(ClaudeEvent::Delta(text.text.clone()));
+                }
+            }
+            Ok(ClaudeOutput::ControlRequest(request)) => {
+                let response = match &request.request {
+                    // A non-blocking request reports a call that already
+                    // ended; the CLI doesn't wait for an answer.
+                    ControlRequestPayload::CanUseTool(call) if call.non_blocking == Some(true) => {
+                        continue;
                     }
+                    ControlRequestPayload::HookCallback(hook) => ControlResponse::success(
+                        &request.request_id,
+                        pre_tool_use(run, &hook.input),
+                    ),
+                    // A prompt the mode doesn't call for, raised by an ask
+                    // rule or the CLI's own checks: the mode wins.
+                    ControlRequestPayload::CanUseTool(call)
+                        if verdict(run.permissions, &call.tool_name, &call.input, &run.workdir)
+                            == Verdict::Allow =>
+                    {
+                        call.allow(&request.request_id)
+                    }
+                    ControlRequestPayload::CanUseTool(call) => {
+                        let approval = ApprovalRequest {
+                            id: request.request_id.clone(),
+                            title: format!("Claude wants to use {}", call.tool_name),
+                            detail: permissions::describe_input(&call.input),
+                        };
+                        let _ = events.send(ClaudeEvent::Approval(approval));
+                        // The CLI holds the call until this answer; other
+                        // requests wait unread on stdout meanwhile.
+                        if await_answer(&mut channels.answers, &request.request_id).await {
+                            call.allow(&request.request_id)
+                        } else {
+                            call.deny("The user denied this action.", &request.request_id)
+                        }
+                    }
+                    _ => {
+                        ControlResponse::error(&request.request_id, "Not supported by this client")
+                    }
+                };
+                if let Err(err) = client.send_control_response(response).await {
+                    let _ = events.send(ClaudeEvent::Failed(format!(
+                        "Claude stopped answering: {err}"
+                    )));
+                    return false;
                 }
             }
             Ok(ClaudeOutput::Result(_)) => {
@@ -300,6 +489,10 @@ async fn run_turn(
                 // The CLI still closes the turn; keep reading to its result.
             }
             Ok(_) => {}
+            Err(claude_codes::Error::ConnectionClosed) => {
+                let _ = events.send(ClaudeEvent::Failed("The Claude session ended.".into()));
+                return false;
+            }
             Err(err) => {
                 let _ = events.send(ClaudeEvent::Failed(format!(
                     "Claude stopped answering: {err}"
@@ -308,13 +501,75 @@ async fn run_turn(
             }
         }
     }
-    let _ = events.send(ClaudeEvent::Failed("The Claude session ended.".into()));
+}
+
+/// The hook's answer for a tool call: allow what [`verdict`] allows — which
+/// overrides the CLI's own prompts, though not ask or deny rules — and ask
+/// for the rest, which overrides allow rules and lands in `can_use_tool`.
+fn pre_tool_use(run: &ClaudeRun, input: &Value) -> Value {
+    let tool = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let tool_input = input.get("tool_input").unwrap_or(&Value::Null);
+    let decision = match verdict(run.permissions, tool, tool_input, &run.workdir) {
+        Verdict::Allow => "allow",
+        Verdict::Ask => "ask",
+    };
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": format!("MultiCoder: {}", run.permissions.label()),
+        },
+    })
+}
+
+/// Waits for the user's answer to approval `id`. Answers to requests that
+/// are no longer pending are dropped; a closed channel — the conversation
+/// went away — denies.
+async fn await_answer(answers: &mut mpsc::UnboundedReceiver<Answer>, id: &str) -> bool {
+    while let Some(answer) = answers.recv().await {
+        if answer.id == id {
+            return answer.allow;
+        }
+    }
     false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdict_follows_the_mode() {
+        let workdir = Path::new("/work/app");
+        let inside = json!({"file_path": "/work/app/src/main.rs"});
+        let outside = json!({"file_path": "/etc/hosts"});
+        let climbing = json!({"file_path": "/work/app/../other/x.rs"});
+        let command = json!({"command": "ls"});
+        use Permissions::*;
+        use Verdict::*;
+        let cases = [
+            (Supervised, "Read", &outside, Allow),
+            (Supervised, "Edit", &inside, Ask),
+            (Supervised, "Bash", &command, Ask),
+            (AllowEdits, "Write", &inside, Allow),
+            (AllowEdits, "Edit", &outside, Ask),
+            (AllowEdits, "Edit", &climbing, Ask),
+            (AllowEdits, "Bash", &command, Ask),
+            (AllowEdits, "mcp__server__tool", &command, Ask),
+            (FullAccess, "Bash", &command, Allow),
+            (FullAccess, "Edit", &outside, Allow),
+        ];
+        for (permissions, tool, input, expected) in cases {
+            assert_eq!(
+                verdict(permissions, tool, input, workdir),
+                expected,
+                "{permissions:?} {tool} {input}"
+            );
+        }
+    }
 
     /// Drives one prompt to its end on the session runtime and returns the
     /// streamed text. Panics when the turn fails or never completes.
@@ -323,9 +578,21 @@ mod tests {
         events: &mut mpsc::UnboundedReceiver<ClaudeEvent>,
         prompt: &str,
     ) -> String {
+        answer_one_turn_deciding(session, events, prompt, false).0
+    }
+
+    /// Like [`answer_one_turn`], answering every approval with `allow` and
+    /// returning the approvals the turn asked for alongside the text.
+    fn answer_one_turn_deciding(
+        session: &ClaudeSession,
+        events: &mut mpsc::UnboundedReceiver<ClaudeEvent>,
+        prompt: &str,
+        allow: bool,
+    ) -> (String, Vec<ApprovalRequest>) {
         session.send(prompt);
         runtime().block_on(async {
             let mut text = String::new();
+            let mut approvals = Vec::new();
             let mut done = false;
             while let Some(event) = events.recv().await {
                 match event {
@@ -336,11 +603,80 @@ mod tests {
                     }
                     ClaudeEvent::Failed(err) => panic!("session failed: {err}"),
                     ClaudeEvent::TurnStart => {}
+                    ClaudeEvent::Approval(request) => {
+                        session.answer(&request.id, allow);
+                        approvals.push(request);
+                    }
                 }
             }
             assert!(done, "the turn never completed");
-            text
+            (text, approvals)
         })
+    }
+
+    /// Live test: a supervised session asks before running a command, and a
+    /// denial keeps it from running; under allow-edits a file write goes
+    /// through unasked even though a project ask rule covers it. (Claude
+    /// ignores project allow rules in an untrusted folder like this one, so
+    /// the allow-rule side can't be set up here.) Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn approvals_follow_the_permission_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-claude-approval-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"permissions": {"ask": ["Write"]}}"#,
+        )
+        .unwrap();
+
+        let (session, mut events) = ClaudeSession::start(
+            &dir,
+            ClaudeModel::Sonnet,
+            None,
+            Uuid::new_v4(),
+            false,
+            Permissions::Supervised,
+        );
+        let (_, approvals) = answer_one_turn_deciding(
+            &session,
+            &mut events,
+            "Use the Bash tool to run exactly: touch denied.txt",
+            false,
+        );
+        drop(session);
+        assert!(
+            approvals
+                .iter()
+                .any(|a| a.detail.contains("touch denied.txt")),
+            "no approval asked for the command: {approvals:?}"
+        );
+        assert!(!dir.join("denied.txt").exists(), "a denied command ran");
+
+        let (session, mut events) = ClaudeSession::start(
+            &dir,
+            ClaudeModel::Sonnet,
+            None,
+            Uuid::new_v4(),
+            false,
+            Permissions::AllowEdits,
+        );
+        let (_, approvals) = answer_one_turn_deciding(
+            &session,
+            &mut events,
+            "Use the Write tool to create notes.txt containing the word hello.",
+            false,
+        );
+        drop(session);
+        assert!(approvals.is_empty(), "an edit asked first: {approvals:?}");
+        assert!(dir.join("notes.txt").exists(), "the edit didn't run");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Live smoke test: drives one real turn against the installed Claude
@@ -358,7 +694,7 @@ mod tests {
             None,
             Uuid::new_v4(),
             false,
-            false,
+            Permissions::Supervised,
         );
         let text = answer_one_turn(&session, &mut events, "Reply with exactly one word: pong");
         // Dropping the session closes the prompt channel; the task takes the
@@ -388,8 +724,14 @@ mod tests {
         let session_id = Uuid::new_v4();
 
         // The "first app run": teach the session a word.
-        let (session, mut events) =
-            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, false, false);
+        let (session, mut events) = ClaudeSession::start(
+            &dir,
+            ClaudeModel::Sonnet,
+            None,
+            session_id,
+            false,
+            Permissions::Supervised,
+        );
         let first = answer_one_turn(
             &session,
             &mut events,
@@ -401,8 +743,14 @@ mod tests {
 
         // The "second app run": resume the same id and ask for recall —
         // only the CLI's persisted history can answer this.
-        let (session, mut events) =
-            ClaudeSession::start(&dir, ClaudeModel::Sonnet, None, session_id, true, false);
+        let (session, mut events) = ClaudeSession::start(
+            &dir,
+            ClaudeModel::Sonnet,
+            None,
+            session_id,
+            true,
+            Permissions::Supervised,
+        );
         let resumed = answer_one_turn(
             &session,
             &mut events,

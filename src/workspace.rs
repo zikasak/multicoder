@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::claude::{ClaudeEvent, ClaudeSession};
 use crate::markdown;
+use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::store::{Store, StoredAgent, StoredRole};
@@ -201,11 +202,19 @@ impl Backend {
         }
     }
 
-    /// Passes the conversation's edit switch on to the running session.
-    fn set_allow_edits(&self, allow: bool) {
+    /// Passes the conversation's permission mode on to the running session.
+    fn set_permissions(&self, permissions: Permissions) {
         match self {
-            Self::Claude(session) => session.set_allow_edits(allow),
-            Self::Pi(session) => session.set_allow_edits(allow),
+            Self::Claude(session) => session.set_permissions(permissions),
+            Self::Pi(session) => session.set_permissions(permissions),
+        }
+    }
+
+    /// Allows or denies a tool call the session is waiting on.
+    fn answer(&self, id: &str, allow: bool) {
+        match self {
+            Self::Claude(session) => session.answer(id, allow),
+            Self::Pi(session) => session.answer(id, allow),
         }
     }
 }
@@ -256,10 +265,12 @@ struct Conversation {
     /// a restart resumes the agent's own history instead of beginning over.
     /// `None` until the conversation's first prompt.
     agent_session_id: Option<String>,
-    /// Whether the agent may edit files. Off by default; unlike the model,
-    /// it can change mid-conversation — the session picks it up before the
-    /// next prompt.
-    allow_edits: bool,
+    /// What the agent may do without asking. Unlike the model, it can
+    /// change mid-conversation — the session picks it up before the next
+    /// prompt.
+    permissions: Permissions,
+    /// Tool calls the agent is waiting on the user for, oldest first.
+    approvals: Vec<ApprovalRequest>,
     /// The conversation's agent session, started with its first prompt.
     agent: Option<Backend>,
     /// Assistant text accumulating for the turn in progress.
@@ -305,7 +316,8 @@ impl Conversation {
             agent_kind,
             model,
             agent_session_id: None,
-            allow_edits: false,
+            permissions: Permissions::default(),
+            approvals: Vec::new(),
             agent: None,
             streaming: None,
             scroll_handle: ScrollHandle::new(),
@@ -554,7 +566,7 @@ impl Workspace {
                             Conversation::new(stored.title.clone(), messages, model, cx);
                         conversation.db_id = stored.id;
                         conversation.agent_session_id = stored.agent_session_id.clone();
-                        conversation.allow_edits = stored.allow_edits;
+                        conversation.permissions = stored.permissions;
                         if let Some((path, branch)) = &stored.worktree {
                             conversation = conversation.in_worktree(path.clone(), branch.clone());
                         }
@@ -669,7 +681,7 @@ impl Workspace {
                         claude_effort(conversation.model.thinking()),
                         session_id,
                         resume,
-                        conversation.allow_edits,
+                        conversation.permissions,
                     );
                     (Backend::Claude(session), AgentStream::Claude(rx))
                 }
@@ -688,7 +700,7 @@ impl Workspace {
                         model.as_ref().map(SharedString::as_str),
                         pi_thinking_level(thinking),
                         &session_id_text,
-                        conversation.allow_edits,
+                        conversation.permissions,
                     );
                     (Backend::Pi(session), AgentStream::Pi(rx))
                 }
@@ -775,15 +787,22 @@ impl Workspace {
                     .push_str(&text);
                 conversation.scroll_handle.scroll_to_bottom();
             }
+            AgentEvent::Claude(ClaudeEvent::Approval(request))
+            | AgentEvent::Pi(PiEvent::Approval(request)) => {
+                conversation.approvals.push(request);
+                conversation.scroll_handle.scroll_to_bottom();
+            }
             AgentEvent::Claude(ClaudeEvent::TurnDone) | AgentEvent::Pi(PiEvent::TurnDone) => {
                 Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = None;
+                conversation.approvals.clear();
                 conversation.scroll_handle.scroll_to_bottom();
             }
             AgentEvent::Claude(ClaudeEvent::Failed(message))
             | AgentEvent::Pi(PiEvent::Failed(message)) => {
                 Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = None;
+                conversation.approvals.clear();
                 let text = format!("⚠️ {message}");
                 conversation.messages.push(Message {
                     role: Role::Assistant,
@@ -1077,9 +1096,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Flips whether a conversation's agent may edit files. A running
+    /// Changes what a conversation's agent may do unasked. A running
     /// session hears about it too, and applies it from the next prompt on.
-    fn set_allow_edits(&mut self, selection: Selection, allow: bool, cx: &mut Context<Self>) {
+    fn set_permissions(
+        &mut self,
+        selection: Selection,
+        permissions: Permissions,
+        cx: &mut Context<Self>,
+    ) {
         let Some(conversation) = self
             .projects
             .get_mut(selection.project)
@@ -1087,15 +1111,40 @@ impl Workspace {
         else {
             return;
         };
-        if conversation.allow_edits == allow {
+        if conversation.permissions == permissions {
             return;
         }
-        conversation.allow_edits = allow;
+        conversation.permissions = permissions;
         if let Some(agent) = &conversation.agent {
-            agent.set_allow_edits(allow);
+            agent.set_permissions(permissions);
         }
         self.store
-            .set_conversation_allow_edits(conversation.db_id, allow);
+            .set_conversation_permissions(conversation.db_id, permissions);
+        cx.notify();
+    }
+
+    /// Passes the user's verdict on a pending tool call to the agent.
+    fn answer_approval(
+        &mut self,
+        selection: Selection,
+        id: &str,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self
+            .projects
+            .get_mut(selection.project)
+            .and_then(|project| project.conversations.get_mut(selection.conversation))
+        else {
+            return;
+        };
+        let Some(ix) = conversation.approvals.iter().position(|a| a.id == id) else {
+            return;
+        };
+        conversation.approvals.remove(ix);
+        if let Some(agent) = &conversation.agent {
+            agent.answer(id, allow);
+        }
         cx.notify();
     }
 
@@ -1684,6 +1733,16 @@ impl Workspace {
                                     .truncate()
                                     .child(conversation.title.clone()),
                             )
+                            .when(!conversation.approvals.is_empty(), |this| {
+                                // Waiting on the user's approval.
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(rgb(0xf9e2af)),
+                                )
+                            })
                             .when(in_worktree, |this| {
                                 this.child(
                                     div()
@@ -2020,7 +2079,7 @@ impl Workspace {
                             .child(display_path(conversation.path(project))),
                     ),
             )
-            .child(Self::render_edits_switch(selection, conversation, cx))
+            .child(Self::render_permissions_picker(selection, conversation, cx))
             .children(agent_badge)
             .child(
                 badge
@@ -2034,43 +2093,141 @@ impl Workspace {
             )
     }
 
-    /// The conversation's edit switch: a toggle that lets its agent change
-    /// files, or keeps it read-only. Always available, since a session
-    /// picks up a change before its next prompt.
-    fn render_edits_switch(
+    /// The conversation's permission mode, as a segmented control. Always
+    /// available, since a session picks up a change before its next prompt.
+    fn render_permissions_picker(
         selection: Selection,
         conversation: &Conversation,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let on = conversation.allow_edits;
-        let track = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .w(px(26.))
-            .h(px(14.))
-            .p(px(2.))
-            .rounded_full()
-            .when(on, |this| this.justify_end().bg(rgb(0xa6e3a1)))
-            .when(!on, |this| this.bg(rgb(0x45475a)))
-            .child(div().size(px(10.)).rounded_full().bg(rgb(0x1e1e2e)));
+        let option = |ix: usize, permissions: Permissions| {
+            let active = conversation.permissions == permissions;
+            div()
+                .id(("permissions", ix))
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(rgb(0x313244)).text_color(match permissions {
+                        Permissions::FullAccess => rgb(0xf38ba8),
+                        _ => rgb(0xcdd6f4),
+                    })
+                })
+                .when(!active, |this| {
+                    this.text_color(rgb(0x9399b2))
+                        .hover(|style| style.text_color(rgb(0xcdd6f4)))
+                })
+                .child(permissions.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_permissions(selection, permissions, cx)
+                }))
+        };
         div()
-            .id("allow-edits")
             .flex_none()
             .flex()
-            .items_center()
-            .gap_1p5()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
+            .p_0p5()
+            .rounded_lg()
             .text_xs()
-            .cursor_pointer()
             .bg(rgb(0x181825))
-            .text_color(if on { rgb(0xcdd6f4) } else { rgb(0x9399b2) })
-            .hover(|style| style.text_color(rgb(0xcdd6f4)))
-            .child(track)
-            .child("Allow edits")
-            .on_click(cx.listener(move |this, _, _, cx| this.set_allow_edits(selection, !on, cx)))
+            .children(
+                Permissions::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, permissions)| option(ix, permissions)),
+            )
+    }
+
+    /// The oldest tool call waiting on the user, with its verdict buttons,
+    /// pinned above the prompt so it stays in view.
+    fn render_approval(
+        selection: Selection,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let request = conversation.approvals.first()?;
+        let waiting = conversation.approvals.len();
+        let button = |id: &'static str, label: &'static str, allow: bool, primary: bool| {
+            let request_id = request.id.clone();
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(primary, |this| {
+                    this.bg(rgb(0xa6e3a1))
+                        .text_color(rgb(0x1e1e2e))
+                        .hover(|style| style.bg(rgb(0x94e2d5)))
+                })
+                .when(!primary, |this| {
+                    this.bg(rgb(0x313244))
+                        .hover(|style| style.bg(rgb(0x45475a)))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_approval(selection, &request_id, allow, cx)
+                }))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .mb_3()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(0xf9e2af))
+                .bg(rgb(0x181825))
+                .text_sm()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(request.title.clone()),
+                        )
+                        .when(waiting > 1, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(rgb(0x6c7086))
+                                    .child(format!("1 of {waiting}")),
+                            )
+                        }),
+                )
+                .when(!request.detail.trim().is_empty(), |this| {
+                    this.child(
+                        div()
+                            .id("approval-detail")
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(0x11111b))
+                            .font_family("Menlo")
+                            .text_xs()
+                            .child(request.detail.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .text_xs()
+                        .child(button("approval-deny", "Deny", false, false))
+                        .child(button("approval-allow", "Allow", true, true)),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Lets a conversation that hasn't started choose between the project
@@ -2233,12 +2390,14 @@ impl Render for Workspace {
                     )
                 } else {
                     // With history: the conversation scrolls, the prompt stays pinned below.
+                    let approval = Self::render_approval(selection, conversation, cx);
                     main.child(Self::render_conversation(conversation)).child(
                         div().flex_none().px_8().pb_8().pt_2().child(
                             div()
                                 .mx_auto()
                                 .w_full()
                                 .max_w(px(CONTENT_MAX_WIDTH))
+                                .children(approval)
                                 .child(prompt),
                         ),
                     )
