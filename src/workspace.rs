@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use claude_codes::{ClaudeModel, EffortLevel};
 use gpui::{
-    AnyElement, App, Context, DefiniteLength, Entity, FocusHandle, Focusable, PathPromptOptions,
-    ScrollHandle, SharedString, Window, div, point, prelude::*, px, rgb,
+    AnyElement, App, Context, DefiniteLength, Entity, FocusHandle, Focusable, MouseButton,
+    MouseDownEvent, PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, SharedString,
+    Window, anchored, deferred, div, point, prelude::*, px, rgb,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -24,6 +25,7 @@ use crate::text_area::{
     ThinkingEffort, ToggleSelector, model_modal,
 };
 use crate::updater::{self, ReleaseInfo, UpdateEvent, UpdateState};
+use crate::worktree::{self, Removal};
 
 const CONTENT_MAX_WIDTH: f32 = 720.;
 const SCROLLBAR_WIDTH: f32 = 12.;
@@ -495,10 +497,7 @@ fn home_dir() -> PathBuf {
 /// Where conversations that run in a worktree check out the project.
 fn worktree_path(project: &Project, branch: &str) -> PathBuf {
     let leaf = branch.rsplit('/').next().unwrap_or(branch);
-    home_dir()
-        .join(".multicoder/worktrees")
-        .join(project.name.as_ref())
-        .join(leaf)
+    worktree::root().join(project.name.as_ref()).join(leaf)
 }
 
 /// Abbreviates the home directory to `~` for display.
@@ -524,6 +523,21 @@ struct ModalChoice {
 struct Selection {
     project: usize,
     conversation: usize,
+}
+
+/// What a sidebar context menu acts on. Held by identity rather than index,
+/// because sending a prompt reorders conversations while the menu or its
+/// confirmation is open.
+#[derive(Clone)]
+enum MenuTarget {
+    Project(PathBuf),
+    /// A conversation, known by its prompt entity.
+    Conversation(Entity<TextArea>),
+}
+
+struct ContextMenu {
+    target: MenuTarget,
+    position: Point<Pixels>,
 }
 
 /// The model a new conversation runs until its picker changes it: Claude's
@@ -597,6 +611,8 @@ pub struct Workspace {
     modal_scrollbar: ScrollbarState,
     /// The modal's search field, shared across conversations.
     search: Entity<SearchField>,
+    /// The sidebar's right-click menu, while open.
+    context_menu: Option<ContextMenu>,
 }
 
 impl Workspace {
@@ -625,6 +641,7 @@ impl Workspace {
             modal_scroll: ScrollHandle::new(),
             modal_scrollbar: ScrollbarState::default(),
             search: cx.new(SearchField::new),
+            context_menu: None,
         };
         if let Some(conversation) = workspace.selected_conversation() {
             conversation.scroll_handle.scroll_to_bottom();
@@ -694,8 +711,8 @@ impl Workspace {
             .collect()
     }
 
-    /// Continues numbering worktree branches after the highest stored one,
-    /// so a fresh branch never reuses a name an earlier session took.
+    /// Continues numbering worktree branches after the highest stored one.
+    /// A deleted conversation's number can come back after a restart.
     fn seed_worktree_count(projects: &[Project]) -> usize {
         let mut highest = 0;
         for project in projects {
@@ -1995,16 +2012,273 @@ impl Workspace {
         }
     }
 
+    fn open_context_menu(
+        &mut self,
+        target: MenuTarget,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenu { target, position });
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn find_conversation(&self, prompt: &Entity<TextArea>) -> Option<Selection> {
+        self.projects.iter().enumerate().find_map(|(project, p)| {
+            let conversation = p.conversations.iter().position(|c| &c.prompt == prompt)?;
+            Some(Selection {
+                project,
+                conversation,
+            })
+        })
+    }
+
+    /// Asks before deleting the context menu's target, since a worktree's
+    /// uncommitted work cannot be recovered.
+    fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        cx.notify();
+        let (message, detail) = match &menu.target {
+            MenuTarget::Conversation(prompt) => {
+                let Some(selection) = self.find_conversation(prompt) else {
+                    return;
+                };
+                let conversation =
+                    &self.projects[selection.project].conversations[selection.conversation];
+                let detail = match &conversation.workdir {
+                    Workdir::Worktree { path, .. } => format!(
+                        "Its history will be deleted, and its worktree at {} removed with \
+                         `git worktree remove --force`, discarding any uncommitted changes \
+                         there. The project folder is not touched.\n\n\
+                         This is NOT reversible.",
+                        display_path(path)
+                    ),
+                    Workdir::Project => "Its history will be deleted. The project folder \
+                                         is not touched.\n\nThis is NOT reversible."
+                        .to_string(),
+                };
+                (format!("Delete “{}”?", conversation.title), detail)
+            }
+            MenuTarget::Project(path) => {
+                let Some(project) = self.projects.iter().find(|p| &p.path == path) else {
+                    return;
+                };
+                let count = project.conversations.len();
+                let worktrees = project
+                    .conversations
+                    .iter()
+                    .filter(|c| matches!(c.workdir, Workdir::Worktree { .. }))
+                    .count();
+                let mut detail = format!(
+                    "{count} conversation{} will be deleted",
+                    if count == 1 { "" } else { "s" }
+                );
+                if worktrees > 0 {
+                    detail.push_str(&format!(
+                        ", and {worktrees} worktree{} removed with `git worktree remove \
+                         --force`, discarding any uncommitted changes in them",
+                        if worktrees == 1 { "" } else { "s" }
+                    ));
+                }
+                detail.push_str(&format!(
+                    ". The project folder {} stays on disk.\n\nThis is NOT reversible.",
+                    display_path(&project.path)
+                ));
+                (
+                    format!("Remove “{}” from MultiCoder?", project.name),
+                    detail,
+                )
+            }
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some(&detail),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        let target = menu.target;
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| match target {
+                MenuTarget::Conversation(prompt) => this.delete_conversation(&prompt, window, cx),
+                MenuTarget::Project(path) => this.delete_project(&path, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Replaces a selection that was just deleted, focusing the new one's
+    /// prompt since the deleted prompt held focus.
+    fn reselect(&mut self, next: Option<Selection>, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal_open = false;
+        self.selected = None;
+        match next {
+            Some(next) => self.select(next, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Every open project folder: worktree removal must never touch one.
+    fn project_paths(&self) -> Vec<PathBuf> {
+        self.projects.iter().map(|p| p.path.clone()).collect()
+    }
+
+    /// Forgets a conversation and removes its worktree from disk. Dropping
+    /// the conversation drops its session, which stops the agent's CLI.
+    fn delete_conversation(
+        &mut self,
+        prompt: &Entity<TextArea>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.find_conversation(prompt) else {
+            return;
+        };
+        let protected = self.project_paths();
+        let project = &mut self.projects[at.project];
+        let mut conversation = project.conversations.remove(at.conversation);
+        let remaining = project.conversations.len();
+        let project_path = project.path.clone();
+        self.store.delete_conversation(conversation.db_id);
+        // Stop the agent before its folder goes.
+        drop(conversation.agent.take());
+
+        if let Some(selected) = &mut self.selected
+            && selected.project == at.project
+        {
+            if selected.conversation == at.conversation {
+                let next = (remaining > 0).then(|| Selection {
+                    project: at.project,
+                    conversation: at.conversation.min(remaining - 1),
+                });
+                self.reselect(next, window, cx);
+            } else if selected.conversation > at.conversation {
+                selected.conversation -= 1;
+            }
+        }
+
+        if let Workdir::Worktree { path, .. } = conversation.workdir {
+            worktree::remove_in_background(
+                vec![Removal {
+                    project: project_path,
+                    worktree: path,
+                }],
+                protected,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Removes a project from the app — never from disk — together with
+    /// its conversations and their worktrees.
+    fn delete_project(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.projects.iter().position(|p| p.path == path) else {
+            return;
+        };
+        let protected = self.project_paths();
+        let mut project = self.projects.remove(ix);
+        self.store.delete_project(project.db_id);
+        // Stop the agents before their folders go.
+        for conversation in &mut project.conversations {
+            drop(conversation.agent.take());
+        }
+
+        if let Some(selected) = &mut self.selected {
+            if selected.project == ix {
+                let next = self
+                    .projects
+                    .iter()
+                    .position(|p| !p.conversations.is_empty())
+                    .map(|project| Selection {
+                        project,
+                        conversation: 0,
+                    });
+                self.reselect(next, window, cx);
+            } else if selected.project > ix {
+                selected.project -= 1;
+            }
+        }
+
+        let removals = project
+            .conversations
+            .into_iter()
+            .filter_map(|conversation| match conversation.workdir {
+                Workdir::Worktree { path, .. } => Some(Removal {
+                    project: project.path.clone(),
+                    worktree: path,
+                }),
+                Workdir::Project => None,
+            })
+            .collect();
+        worktree::remove_in_background(removals, protected);
+        cx.notify();
+    }
+
+    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let item = div()
+            .id("context-delete")
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .text_sm()
+            .text_color(rgb(0xf38ba8))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0x45475a)))
+            .child("Delete")
+            .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)));
+        Some(
+            deferred(
+                anchored().position(menu.position).snap_to_window().child(
+                    div()
+                        .occlude()
+                        .min_w(px(160.))
+                        .p_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(0x45475a))
+                        .bg(rgb(0x313244))
+                        .shadow_lg()
+                        .on_mouse_down_out(
+                            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
+                        )
+                        .child(item),
+                ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
     fn render_project(&self, ix: usize, project: &Project, cx: &mut Context<Self>) -> AnyElement {
         let group = SharedString::from(format!("project-header-{ix}"));
         let holds_selection = self.selected.is_some_and(|selected| selected.project == ix);
 
+        let menu_path = project.path.clone();
         let header = div()
             .group(group.clone())
             .flex()
             .items_center()
             .rounded_md()
             .hover(|style| style.bg(rgb(0x1e1e2e)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let target = MenuTarget::Project(menu_path.clone());
+                    this.open_context_menu(target, event.position, cx)
+                }),
+            )
             .child(
                 div()
                     .id("toggle")
@@ -2067,8 +2341,16 @@ impl Workspace {
                         };
                         let selected = self.selected == Some(selection);
                         let in_worktree = matches!(conversation.workdir, Workdir::Worktree { .. });
+                        let menu_prompt = conversation.prompt.clone();
                         div()
                             .id(("conversation", cix))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    let target = MenuTarget::Conversation(menu_prompt.clone());
+                                    this.open_context_menu(target, event.position, cx)
+                                }),
+                            )
                             .flex()
                             .items_center()
                             .gap_2()
@@ -2959,6 +3241,9 @@ impl Render for Workspace {
         {
             let data = self.modal_data(self.selected_conversation().unwrap(), cx);
             root = root.child(model_modal(&self.search, &data, cx));
+        }
+        if let Some(menu) = self.render_context_menu(cx) {
+            root = root.child(menu);
         }
         root
     }

@@ -26,8 +26,8 @@
 //! its verdict is ask. Deny rules still apply in every mode.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use claude_codes::io::{ContentDelta, StreamEvent};
 use claude_codes::{
@@ -36,7 +36,7 @@ use claude_codes::{
     PermissionMode,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::permissions::{self, ApprovalRequest, Permissions};
@@ -67,6 +67,9 @@ pub struct ClaudeSession {
     /// Approval answers bypass the command queue: the turn waiting on one
     /// is what the queued commands wait behind.
     answers: mpsc::UnboundedSender<Answer>,
+    /// Dropped with the last clone, which ends the session at once: even
+    /// mid-turn, so a deleted conversation's agent stops touching its folder.
+    _stop: Arc<oneshot::Sender<()>>,
 }
 
 /// The user's verdict on an [`ApprovalRequest`], by its id.
@@ -186,6 +189,7 @@ impl ClaudeSession {
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (answers_tx, answers_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
         let workdir = workdir.to_path_buf();
         let run = ClaudeRun {
             workdir,
@@ -198,12 +202,19 @@ impl ClaudeSession {
             answers: answers_rx,
             events: events_tx,
         };
-        runtime().spawn(run_session(run, session_id, resume, channels));
+        runtime().spawn(async move {
+            // Losing the race drops the session's client, whose `Drop` kills the CLI.
+            tokio::select! {
+                () = run_session(run, session_id, resume, channels) => {}
+                _ = stop_rx => {}
+            }
+        });
         (
             Self {
                 id,
                 commands: prompts_tx,
                 answers: answers_tx,
+                _stop: Arc::new(stop_tx),
             },
             events_rx,
         )

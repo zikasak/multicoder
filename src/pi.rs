@@ -22,8 +22,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use pi_codes::PiEvent as PiFrame;
 use pi_codes::{
@@ -32,7 +32,7 @@ use pi_codes::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::permissions::{self, ApprovalRequest, Permissions};
 
@@ -147,6 +147,9 @@ pub struct PiSession {
     /// Approval answers bypass the command queue: the turn waiting on one
     /// is what the queued commands wait behind.
     answers: mpsc::UnboundedSender<Answer>,
+    /// Dropped with the last clone, which ends the session at once: even
+    /// mid-turn, so a deleted conversation's agent stops touching its folder.
+    _stop: Arc<oneshot::Sender<()>>,
 }
 
 /// The user's verdict on an [`ApprovalRequest`], by its id.
@@ -214,6 +217,7 @@ impl PiSession {
         let (prompts_tx, prompts_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (answers_tx, answers_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
         let workdir = workdir.to_path_buf();
         let provider = provider.map(str::to_string);
         let model = model.map(str::to_string);
@@ -232,12 +236,19 @@ impl PiSession {
             answers: answers_rx,
             events: events_tx,
         };
-        runtime().spawn(run_session(run, channels));
+        runtime().spawn(async move {
+            // Losing the race drops the session's process, killed on drop.
+            tokio::select! {
+                () = run_session(run, channels) => {}
+                _ = stop_rx => {}
+            }
+        });
         (
             Self {
                 id,
                 commands: prompts_tx,
                 answers: answers_tx,
+                _stop: Arc::new(stop_tx),
             },
             events_rx,
         )

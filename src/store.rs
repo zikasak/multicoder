@@ -602,6 +602,26 @@ impl Store {
         self.touch_conversation(conversation_id);
     }
 
+    /// Forgets a conversation and its messages.
+    pub fn delete_conversation(&self, id: i64) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        if let Err(err) = conn.execute("DELETE FROM conversations WHERE id = ?1", params![id]) {
+            Self::report("delete conversation", &err);
+        }
+    }
+
+    /// Forgets a project with all its conversations and messages.
+    pub fn delete_project(&self, id: i64) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        if let Err(err) = conn.execute("DELETE FROM projects WHERE id = ?1", params![id]) {
+            Self::report("delete project", &err);
+        }
+    }
+
     /// Logs a failed write. The app keeps running; the change is simply not
     /// persisted.
     fn report(what: &str, err: &rusqlite::Error) {
@@ -854,6 +874,39 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         store.touch_conversation(older);
         assert_eq!(order(&store), vec![older, newer]);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn deletes_cascade_to_conversations_and_messages() {
+        let (store, path) = temp_store("delete");
+        let agent = StoredAgent::Claude {
+            model: ClaudeModel::Sonnet,
+            thinking: ThinkingEffort::Off,
+        };
+        let kept = store.insert_project(Path::new("/tmp/code/kept")).unwrap();
+        let gone = store.insert_project(Path::new("/tmp/code/gone")).unwrap();
+        let first = store.insert_conversation(kept, "first", &agent).unwrap();
+        let second = store.insert_conversation(kept, "second", &agent).unwrap();
+        let other = store.insert_conversation(gone, "other", &agent).unwrap();
+        for id in [first, second, other] {
+            store.insert_message(id, StoredRole::User, "hello");
+        }
+
+        store.delete_conversation(first);
+        store.delete_project(gone);
+
+        let projects = store.load_projects();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, kept);
+        assert_eq!(projects[0].conversations.len(), 1);
+        assert_eq!(projects[0].conversations[0].id, second);
+        let conn = store.conn.as_ref().unwrap();
+        let messages: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(messages, 1);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
