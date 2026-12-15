@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/zikasak/multicoder/compare/v0.4.0...v0.5.0) (2026-12-15)
+
+
+### Features
+
+* **workspace:** delete projects and conversations from a context menu ([#32](https://github.com/zikasak/multicoder/issues/32)) ([add274c](https://github.com/zikasak/multicoder/commit/add274c96d20b1d9c25bcb26deaa7656446df62b))
+
 ## [0.4.0](https://github.com/zikasak/multicoder/compare/v0.3.0...v0.4.0) (2026-12-14)
 
 
