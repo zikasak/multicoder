@@ -835,10 +835,21 @@ impl Workspace {
                     let (result_tx, mut result_rx) = mpsc::unbounded_channel();
                     std::thread::spawn(move || {
                         let result = (|| -> Result<(), String> {
+                            // The cut ref comes from the local copy, so
+                            // refresh it first — the worktree should start
+                            // on current code, not whatever was last
+                            // fetched. "Current checkout" is the folder's
+                            // live state, which a fetch cannot change.
                             let from = match &run_source {
-                                WorktreeSource::Origin => git::default_branch(&run_project)?,
+                                WorktreeSource::Origin => {
+                                    git::fetch_origin(&run_project)?;
+                                    git::default_branch(&run_project)?
+                                }
                                 WorktreeSource::Checkout => "HEAD".to_string(),
-                                WorktreeSource::Branch(name) => name.clone(),
+                                WorktreeSource::Branch(name) => {
+                                    git::fetch_origin(&run_project)?;
+                                    git::sync_branch(&run_project, name)?
+                                }
                             };
                             git::add_worktree(&run_project, &run_path, &run_branch, &from)
                         })();
