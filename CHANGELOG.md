@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/zikasak/multicoder/compare/v0.6.0...v0.7.0) (2026-12-16)
+
+
+### Features
+
+* **workspace:** refresh the local copy before cutting a worktree ([#36](https://github.com/zikasak/multicoder/issues/36)) ([ca34bd0](https://github.com/zikasak/multicoder/commit/ca34bd0cd3f81d0aecbdaa5237613b97fb0c695b))
+
 ## [0.6.0](https://github.com/zikasak/multicoder/compare/v0.5.0...v0.6.0) (2026-12-16)
 
 
