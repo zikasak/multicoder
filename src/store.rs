@@ -36,7 +36,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -103,6 +103,13 @@ const SCHEMA_V5: &str = "
 ALTER TABLE conversations ADD COLUMN worktree_source TEXT;
 ";
 
+/// Schema version 6: the agent's thinking that led to an assistant message,
+/// streamed live and kept with the reply it preceded. `NULL` for everything
+/// written before the column existed, and for messages without thinking.
+const SCHEMA_V6: &str = "
+ALTER TABLE messages ADD COLUMN thinking TEXT;
+";
+
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
 /// `AgentModel`; the strings are the crate's own model aliases, so an alias
 /// that resolves to a newer model in a later CLI keeps working.
@@ -162,6 +169,8 @@ impl StoredRole {
 pub struct StoredMessage {
     pub role: StoredRole,
     pub text: String,
+    /// The agent's thinking that led to this message, when it had any.
+    pub thinking: Option<String>,
 }
 
 /// Where a conversation's agent works: the worktree checkout it runs in,
@@ -371,7 +380,10 @@ impl Store {
         }
 
         let mut message_rows = conn
-            .prepare("SELECT role, text FROM messages WHERE conversation_id = ?1 ORDER BY id")
+            .prepare(
+                "SELECT role, text, thinking FROM messages \
+                 WHERE conversation_id = ?1 ORDER BY id",
+            )
             .expect("store: message query");
         for project in &mut projects {
             for conversation in &mut project.conversations {
@@ -380,6 +392,7 @@ impl Store {
                         Ok(StoredMessage {
                             role: StoredRole::parse(&row.get::<_, String>("role")?),
                             text: row.get("text")?,
+                            thinking: row.get("thinking")?,
                         })
                     })
                     .expect("store: message query");
@@ -586,14 +599,22 @@ impl Store {
     }
 
     /// Appends a message to a conversation's history and marks the
-    /// conversation as the most recently active.
-    pub fn insert_message(&self, conversation_id: i64, role: StoredRole, text: &str) {
+    /// conversation as the most recently active. `thinking` is the agent's
+    /// reasoning that led to it, when there was any.
+    pub fn insert_message(
+        &self,
+        conversation_id: i64,
+        role: StoredRole,
+        text: &str,
+        thinking: Option<&str>,
+    ) {
         let Some(conn) = self.conn.as_ref() else {
             return;
         };
         let result = conn.execute(
-            "INSERT INTO messages (conversation_id, role, text) VALUES (?1, ?2, ?3)",
-            params![conversation_id, role.as_str(), text],
+            "INSERT INTO messages (conversation_id, role, text, thinking) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![conversation_id, role.as_str(), text, thinking],
         );
         if let Err(err) = result {
             Self::report("insert message", &err);
@@ -649,6 +670,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if version < 5 {
         conn.execute_batch(SCHEMA_V5)?;
     }
+    if version < 6 {
+        conn.execute_batch(SCHEMA_V6)?;
+    }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
@@ -685,8 +709,13 @@ mod tests {
         let conversation = store
             .insert_conversation(project_id, "New conversation", &agent)
             .expect("conversation stored");
-        store.insert_message(conversation, StoredRole::User, "hello");
-        store.insert_message(conversation, StoredRole::Assistant, "hi there");
+        store.insert_message(conversation, StoredRole::User, "hello", None);
+        store.insert_message(
+            conversation,
+            StoredRole::Assistant,
+            "hi there",
+            Some("The user greeted me; answer briefly."),
+        );
         store.rename_conversation(conversation, "hello");
         store.set_conversation_worktree(
             conversation,
@@ -748,10 +777,12 @@ mod tests {
                 StoredMessage {
                     role: StoredRole::User,
                     text: "hello".into(),
+                    thinking: None,
                 },
                 StoredMessage {
                     role: StoredRole::Assistant,
                     text: "hi there".into(),
+                    thinking: Some("The user greeted me; answer briefly.".into()),
                 },
             ]
         );
@@ -891,7 +922,7 @@ mod tests {
         let second = store.insert_conversation(kept, "second", &agent).unwrap();
         let other = store.insert_conversation(gone, "other", &agent).unwrap();
         for id in [first, second, other] {
-            store.insert_message(id, StoredRole::User, "hello");
+            store.insert_message(id, StoredRole::User, "hello", None);
         }
 
         store.delete_conversation(first);
@@ -938,7 +969,7 @@ mod tests {
                 )
                 .is_none()
         );
-        store.insert_message(1, StoredRole::User, "hello");
+        store.insert_message(1, StoredRole::User, "hello", None);
         store.rename_conversation(1, "t");
         store.touch_conversation(1);
         store.set_conversation_worktree(1, None);

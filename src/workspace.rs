@@ -46,6 +46,9 @@ enum Role {
 struct Message {
     role: Role,
     text: SharedString,
+    /// The agent's thinking that led to this message, when it had any.
+    /// Rendered above the text as a muted block.
+    thinking: Option<SharedString>,
 }
 
 /// Which coding agent drives a conversation.
@@ -363,6 +366,12 @@ struct Conversation {
     agent: Option<Backend>,
     /// Assistant text accumulating for the turn in progress.
     streaming: Option<String>,
+    /// Thinking text accumulating for the turn in progress, streamed
+    /// ahead of the text it leads.
+    thinking: Option<String>,
+    /// The model the CLI reports it is really running — the selected alias
+    /// resolved to a concrete model — once its first response names it.
+    reported_model: Option<SharedString>,
     scroll_handle: ScrollHandle,
     scrollbar: ScrollbarState,
     /// Each conversation keeps its own draft, cursor and selection.
@@ -412,6 +421,8 @@ impl Conversation {
             approvals: Vec::new(),
             agent: None,
             streaming: None,
+            thinking: None,
+            reported_model: None,
             scroll_handle: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
             prompt,
@@ -684,6 +695,11 @@ impl Workspace {
                                     StoredRole::Assistant => Role::Assistant,
                                 },
                                 text: SharedString::from(message.text.clone()),
+                                thinking: message
+                                    .thinking
+                                    .as_deref()
+                                    .map(SharedString::from)
+                                    .filter(|thinking| !thinking.is_empty()),
                             })
                             .collect();
                         let mut conversation =
@@ -775,9 +791,10 @@ impl Workspace {
         conversation.messages.push(Message {
             role: Role::User,
             text: text.to_string().into(),
+            thinking: None,
         });
         self.store
-            .insert_message(conversation.db_id, StoredRole::User, text);
+            .insert_message(conversation.db_id, StoredRole::User, text, None);
         conversation.scroll_handle.scroll_to_bottom();
 
         // The conversation's agent session starts with its first prompt and
@@ -925,6 +942,7 @@ impl Workspace {
             AgentEvent::Claude(ClaudeEvent::TurnStart) | AgentEvent::Pi(PiEvent::TurnStart) => {
                 Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = Some(String::new());
+                conversation.thinking = Some(String::new());
             }
             AgentEvent::Claude(ClaudeEvent::Delta(text)) | AgentEvent::Pi(PiEvent::Delta(text)) => {
                 conversation
@@ -932,6 +950,17 @@ impl Workspace {
                     .get_or_insert_with(String::new)
                     .push_str(&text);
                 conversation.scroll_handle.scroll_to_bottom();
+            }
+            AgentEvent::Claude(ClaudeEvent::Thinking(text))
+            | AgentEvent::Pi(PiEvent::Thinking(text)) => {
+                conversation
+                    .thinking
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
+                conversation.scroll_handle.scroll_to_bottom();
+            }
+            AgentEvent::Claude(ClaudeEvent::Model(model)) => {
+                conversation.reported_model = Some(model.into());
             }
             AgentEvent::Claude(ClaudeEvent::Approval(request))
             | AgentEvent::Pi(PiEvent::Approval(request)) => {
@@ -941,6 +970,7 @@ impl Workspace {
             AgentEvent::Claude(ClaudeEvent::TurnDone) | AgentEvent::Pi(PiEvent::TurnDone) => {
                 Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = None;
+                conversation.thinking = None;
                 conversation.approvals.clear();
                 conversation.scroll_handle.scroll_to_bottom();
             }
@@ -948,32 +978,44 @@ impl Workspace {
             | AgentEvent::Pi(PiEvent::Failed(message)) => {
                 Self::finalize_streaming(conversation, &self.store);
                 conversation.streaming = None;
+                conversation.thinking = None;
                 conversation.approvals.clear();
                 let text = format!("⚠️ {message}");
                 conversation.messages.push(Message {
                     role: Role::Assistant,
                     text: text.clone().into(),
+                    thinking: None,
                 });
                 self.store
-                    .insert_message(conversation.db_id, StoredRole::Assistant, &text);
+                    .insert_message(conversation.db_id, StoredRole::Assistant, &text, None);
                 conversation.scroll_handle.scroll_to_bottom();
             }
         }
         cx.notify();
     }
 
-    /// Moves the text accumulated for the turn in progress into the
-    /// conversation's history, persisted like every other message.
+    /// Moves the text and thinking accumulated for the turn in progress
+    /// into the conversation's history, persisted like every other message.
+    /// A turn that only thought — no reply text — keeps its thinking as the
+    /// message's.
     fn finalize_streaming(conversation: &mut Conversation, store: &Store) {
-        if let Some(text) = conversation.streaming.take()
-            && !text.trim().is_empty()
-        {
-            store.insert_message(conversation.db_id, StoredRole::Assistant, &text);
-            conversation.messages.push(Message {
-                role: Role::Assistant,
-                text: text.into(),
-            });
+        let text = conversation.streaming.take().unwrap_or_default();
+        let thinking = conversation.thinking.take().unwrap_or_default();
+        let thinking = (!thinking.trim().is_empty()).then_some(thinking);
+        if text.trim().is_empty() && thinking.is_none() {
+            return;
         }
+        store.insert_message(
+            conversation.db_id,
+            StoredRole::Assistant,
+            &text,
+            thinking.as_deref(),
+        );
+        conversation.messages.push(Message {
+            role: Role::Assistant,
+            text: text.into(),
+            thinking: thinking.map(SharedString::from),
+        });
     }
 
     fn conversation(&self, selection: Selection) -> Option<&Conversation> {
@@ -1352,9 +1394,10 @@ impl Workspace {
                 conversation.messages.push(Message {
                     role: Role::Assistant,
                     text: text.clone().into(),
+                    thinking: None,
                 });
                 self.store
-                    .insert_message(start.db_id, StoredRole::Assistant, &text);
+                    .insert_message(start.db_id, StoredRole::Assistant, &text, None);
                 conversation.scroll_handle.scroll_to_bottom();
                 cx.notify();
                 return;
@@ -2611,7 +2654,19 @@ impl Workspace {
                         .child(message.text.clone()),
                 )
                 .into_any_element(),
-            Role::Assistant => Self::render_assistant_text(&message.text),
+            Role::Assistant => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(
+                    message
+                        .thinking
+                        .as_deref()
+                        .filter(|thinking| !thinking.trim().is_empty())
+                        .map(Self::render_thinking),
+                )
+                .child(Self::render_assistant_text(&message.text))
+                .into_any_element(),
         }
     }
 
@@ -2623,17 +2678,51 @@ impl Workspace {
         markdown::render_markdown(text)
     }
 
-    /// The turn still streaming, rendered below the finished messages.
+    /// The agent's reasoning that led to a reply: muted and set apart from
+    /// the text it preceded, the way a scratch note sits beside an answer.
+    fn render_thinking(text: &str) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .pl_3()
+            .border_l_2()
+            .border_color(rgb(0x45475a))
+            .text_sm()
+            .text_color(rgb(0x6c7086))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Thinking"),
+            )
+            .child(div().italic().child(text.to_string()))
+            .into_any_element()
+    }
+
+    /// The turn still streaming, rendered below the finished messages: the
+    /// thinking so far above the reply text taking shape under it, or a
+    /// working indicator while neither has arrived.
     fn render_streaming(conversation: &Conversation) -> Option<AnyElement> {
         let streaming = conversation.streaming.as_ref()?;
-        Some(if streaming.trim().is_empty() {
+        let thinking = conversation
+            .thinking
+            .as_deref()
+            .filter(|thinking| !thinking.trim().is_empty())
+            .map(Self::render_thinking);
+        Some(if streaming.trim().is_empty() && thinking.is_none() {
             div()
                 .text_sm()
                 .text_color(rgb(0x6c7086))
                 .child("Working…")
                 .into_any_element()
         } else {
-            Self::render_assistant_text(streaming)
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(thinking)
+                .child(Self::render_assistant_text(streaming))
+                .into_any_element()
         })
     }
 
@@ -2645,8 +2734,12 @@ impl Workspace {
         conversation: &Conversation,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Badge naming the agent driving a started conversation.
+        // Badge naming the agent driving a started conversation and the
+        // model it really runs: the picked model until the CLI's first
+        // response names the concrete one the alias resolved to.
         let agent_badge = conversation.agent.as_ref().map(|_| {
+            let picked = conversation.model.label();
+            let model = conversation.reported_model.as_ref().unwrap_or(&picked);
             div()
                 .flex_none()
                 .max_w(px(220.))
@@ -2660,11 +2753,7 @@ impl Workspace {
                     AgentKind::Pi => rgb(0xa6e3a1),
                 })
                 .bg(rgb(0x181825))
-                .child(format!(
-                    "{} · {}",
-                    conversation.agent_kind.label(),
-                    conversation.model.label()
-                ))
+                .child(format!("{} · {}", conversation.agent_kind.label(), model))
         });
         let badge = match &conversation.workdir {
             Workdir::Project => div()

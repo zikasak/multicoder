@@ -49,6 +49,11 @@ pub enum ClaudeEvent {
     TurnStart,
     /// Incremental assistant text for the turn in progress.
     Delta(String),
+    /// Incremental thinking text for the turn in progress.
+    Thinking(String),
+    /// The model the CLI is really running, as its first response names
+    /// it: the selected alias resolved to a concrete model.
+    Model(String),
     /// A tool call waits for the user; answer with [`ClaudeSession::answer`].
     Approval(ApprovalRequest),
     /// The CLI finished the turn with its `result` frame.
@@ -340,6 +345,12 @@ async fn run_session(mut run: ClaudeRun, session_id: Uuid, resume: bool, mut cha
 /// transcript the CLI persisted for that id, and a fresh start pins the id
 /// so the session persists under it for later resumes. Returns the client
 /// paired with the session id its turns are stamped with.
+///
+/// The CLI withholds thinking text unless asked for it — its default
+/// `thinking.display` is `"updates"`, which streams only token estimates —
+/// so the spawn requests `"summarized"`. A CLI old enough not to know the
+/// flag rejects it and dies before the handshake; the spawn is then retried
+/// once without it, and those CLIs simply run without thinking text.
 async fn start_client(
     run: &ClaudeRun,
     session_id: Uuid,
@@ -352,8 +363,27 @@ async fn start_client(
             workdir.display()
         ));
     }
+    let mut last_err = None;
+    for thinking_display in [true, false] {
+        match spawn_client(run, session_id, resume, thinking_display).await {
+            Ok(session) => return Ok(session),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.expect("the loop ran at least once"))
+}
+
+/// Builds the CLI command, spawns it, and completes the handshake.
+/// `thinking_display` asks for the summarized thinking text the UI streams;
+/// see [`start_client`] for the fallback when the CLI refuses the flag.
+async fn spawn_client(
+    run: &ClaudeRun,
+    session_id: Uuid,
+    resume: bool,
+    thinking_display: bool,
+) -> Result<(AsyncClient, Uuid), String> {
     let mut builder = ClaudeCliBuilder::new()
-        .working_directory(workdir)
+        .working_directory(run.workdir.as_path())
         .include_partial_messages(true)
         .model(run.model.cli_arg())
         .permission_mode(permission_mode(run.permissions))
@@ -366,9 +396,19 @@ async fn start_client(
     if let Some(level) = &run.effort {
         builder = builder.effort(level.clone());
     }
-    let mut client = AsyncClient::from_builder(builder)
-        .await
+    // The builder has no flag for the thinking display, so it rides along
+    // on the command the builder assembles.
+    let mut command = builder
+        .build_command()
         .map_err(|err| format!("Claude couldn't start: {err}"))?;
+    if thinking_display {
+        command.arg("--thinking-display").arg("summarized");
+    }
+    let child = command
+        .spawn()
+        .map_err(|err| format!("Claude couldn't start: {err}"))?;
+    let mut client =
+        AsyncClient::new(child).map_err(|err| format!("Claude couldn't start: {err}"))?;
     initialize(&mut client)
         .await
         .map_err(|err| format!("Claude couldn't start: {err}"))?;
@@ -413,10 +453,10 @@ async fn initialize(client: &mut AsyncClient) -> Result<(), String> {
 /// Streams one turn's replies until the CLI's `result` frame. Returns whether
 /// the session is still healthy afterwards.
 ///
-/// Text arrives token by token as `stream_event` deltas. The complete
-/// `assistant` frames that duplicate them — and carry subagent narration,
-/// which doesn't stream — are skipped, so the live deltas are the only text
-/// source. Tool activity is not shown yet.
+/// Text and thinking arrive token by token as `stream_event` deltas. The
+/// complete `assistant` frames that duplicate them — and carry subagent
+/// narration, which doesn't stream — are skipped, so the live deltas are the
+/// only source. Tool activity is not shown yet.
 async fn run_turn(
     client: &mut AsyncClient,
     session_uuid: Uuid,
@@ -437,10 +477,32 @@ async fn run_turn(
     loop {
         match client.receive().await {
             Ok(ClaudeOutput::StreamEvent(frame)) => {
-                if let StreamEvent::ContentBlockDelta(delta) = &frame.event
-                    && let ContentDelta::Text(text) = &delta.delta
-                {
-                    let _ = events.send(ClaudeEvent::Delta(text.text.clone()));
+                // A subagent's frames carry a parent tool use id; the
+                // conversation shows only its own agent's stream. (The CLI
+                // omits subagent text and thinking by default, so this
+                // guard holds the line if that ever changes.)
+                if frame.parent_tool_use_id.is_some() {
+                    continue;
+                }
+                match &frame.event {
+                    StreamEvent::MessageStart(start) => {
+                        if let Some(model) = &start.message.model {
+                            let _ = events.send(ClaudeEvent::Model(model.clone()));
+                        }
+                    }
+                    StreamEvent::ContentBlockDelta(delta) => match &delta.delta {
+                        ContentDelta::Text(text) => {
+                            let _ = events.send(ClaudeEvent::Delta(text.text.clone()));
+                        }
+                        // In the CLI's default `updates` display the
+                        // thinking text is empty; the spawn asks for
+                        // `summarized` so real text streams here.
+                        ContentDelta::Thinking(thinking) if !thinking.thinking.is_empty() => {
+                            let _ = events.send(ClaudeEvent::Thinking(thinking.thinking.clone()));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
             Ok(ClaudeOutput::ControlRequest(request)) => {
@@ -613,7 +675,7 @@ mod tests {
                         break;
                     }
                     ClaudeEvent::Failed(err) => panic!("session failed: {err}"),
-                    ClaudeEvent::TurnStart => {}
+                    ClaudeEvent::TurnStart | ClaudeEvent::Thinking(_) | ClaudeEvent::Model(_) => {}
                     ClaudeEvent::Approval(request) => {
                         session.answer(&request.id, allow);
                         approvals.push(request);

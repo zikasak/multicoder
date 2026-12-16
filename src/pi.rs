@@ -129,6 +129,8 @@ pub enum PiEvent {
     TurnStart,
     /// Incremental assistant text for the turn in progress.
     Delta(String),
+    /// Incremental thinking text for the turn in progress.
+    Thinking(String),
     /// A tool call waits for the user; answer with [`PiSession::answer`].
     Approval(ApprovalRequest),
     /// The CLI finished the turn with its `agent_end` event.
@@ -540,9 +542,11 @@ async fn answer_prompt(
 /// Streams one turn's replies from the prompt ack to the CLI's `agent_end`.
 ///
 /// Text arrives token by token as `message_update` frames carrying an
-/// incremental `text_delta`. Tool activity is not shown yet. Provider
-/// failures arrive as an assistant message with stop reason `error` —
-/// reported, then the run is read to its end like any other.
+/// incremental `text_delta`, and thinking the same way through
+/// `thinking_delta` — only when the run's thinking level is on and the
+/// model reasons. Tool activity is not shown yet. Provider failures arrive
+/// as an assistant message with stop reason `error` — reported, then the
+/// run is read to its end like any other.
 async fn run_turn(client: &mut PiProcess, prompt: &str, channels: &mut Channels) -> Turn {
     let ack = match client
         .request(RpcCommand::Prompt {
@@ -575,13 +579,22 @@ async fn run_turn(client: &mut PiProcess, prompt: &str, channels: &mut Channels)
                 assistant_message_event,
                 ..
             })) => {
-                if assistant_message_event.get("type").and_then(|t| t.as_str())
-                    == Some("text_delta")
-                    && let Some(delta) = assistant_message_event
-                        .get("delta")
-                        .and_then(|d| d.as_str())
-                {
-                    let _ = channels.events.send(PiEvent::Delta(delta.to_string()));
+                let Some(event_type) = assistant_message_event.get("type").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(delta) = assistant_message_event.get("delta").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                match event_type {
+                    "text_delta" => {
+                        let _ = channels.events.send(PiEvent::Delta(delta.to_string()));
+                    }
+                    "thinking_delta" => {
+                        let _ = channels.events.send(PiEvent::Thinking(delta.to_string()));
+                    }
+                    _ => {}
                 }
             }
             Ok(Some(PiFrame::MessageEnd { message })) => {
@@ -709,7 +722,7 @@ mod tests {
                         failed = Some(err);
                         break;
                     }
-                    PiEvent::TurnStart => {}
+                    PiEvent::TurnStart | PiEvent::Thinking(_) => {}
                     PiEvent::Approval(request) => {
                         session.answer(&request.id, allow);
                         approvals.push(request);
@@ -839,6 +852,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         panic!(
             "no catalog model answered a prompt:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    /// Live smoke test: a reasoning model at a thinking level streams its
+    /// thinking text alongside its reply — the [`PiEvent::Thinking`]s the
+    /// conversation renders live (needs `pi` on PATH and a working
+    /// provider). Models that don't reason get no thinking, so the test
+    /// walks the reasoning models until one answers; a machine whose
+    /// catalog holds none skips the check. Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn reasoning_models_stream_their_thinking() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-pi-thinking-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let models = runtime()
+            .block_on(list_models().recv())
+            .expect("the model list closed without a result")
+            .expect("list_models failed");
+        let reasoning: Vec<&PiModel> = models
+            .iter()
+            .filter(|model| model.reasoning)
+            .take(4)
+            .collect();
+        if reasoning.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut problems = Vec::new();
+        for model in reasoning {
+            let (session, mut events) = PiSession::start(
+                &dir,
+                Some(&model.provider),
+                Some(&model.id),
+                "high",
+                &Uuid::new_v4().to_string(),
+                Permissions::Supervised,
+            );
+            session.send("What is 17 * 23? Think it through step by step.");
+            let (thinking, done, failed) = runtime().block_on(async {
+                let mut thinking = String::new();
+                let mut done = false;
+                let mut failed = None;
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PiEvent::Thinking(delta) => thinking.push_str(&delta),
+                        PiEvent::TurnDone => {
+                            done = true;
+                            break;
+                        }
+                        PiEvent::Failed(err) => {
+                            failed = Some(err);
+                            break;
+                        }
+                        // The prompt needs no tool, but a call that
+                        // arrives anyway must not hang the test.
+                        PiEvent::Approval(request) => session.answer(&request.id, false),
+                        _ => {}
+                    }
+                }
+                (thinking, done, failed)
+            });
+            // Dropping the session closes the prompt channel; the task
+            // takes the CLI down with it.
+            drop(session);
+
+            if !done {
+                problems.push(format!(
+                    "{}: the turn never completed ({failed:?})",
+                    model.id
+                ));
+                continue;
+            }
+            if thinking.is_empty() {
+                problems.push(format!("{}: the turn streamed no thinking", model.id));
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!(
+            "no reasoning model streamed its thinking:\n{}",
             problems.join("\n")
         );
     }
