@@ -41,14 +41,22 @@ pub fn default_branch(repo: &Path) -> Result<String, String> {
     Err("no default branch found: fetch origin or check out a branch first".into())
 }
 
-/// Fetches origin so the local copy of its branches is current. A
-/// repository without an origin remote has nothing to fetch from, so
-/// there is nothing to update.
+/// Fetches origin so the local copy of its branches is current, and
+/// repoints the cached `origin/HEAD` at the remote's current default:
+/// a plain fetch updates the tracking refs but leaves that symbolic ref
+/// where the clone left it, so a remote whose default branch moved would
+/// otherwise still resolve to the old one. The repoint is best-effort — a
+/// remote that cannot report a HEAD has no default to track, and the
+/// tracking refs are fresh regardless. A repository without an origin
+/// remote has nothing to fetch from, so there is nothing to update.
 pub fn fetch_origin(repo: &Path) -> Result<(), String> {
     if git(repo, &["remote", "get-url", "origin"]).is_err() {
         return Ok(());
     }
     git(repo, &["fetch", "origin"])?;
+    // Best-effort: an empty or HEAD-less remote cannot report a default,
+    // and that is not a failure of the fetch.
+    let _ = git(repo, &["remote", "set-head", "origin", "--auto"]);
     Ok(())
 }
 
@@ -251,6 +259,54 @@ mod tests {
 
         std::fs::remove_dir_all(lone).ok();
         std::fs::remove_dir_all(&bare.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn fetch_origin_repoints_a_stale_default_branch() {
+        // A clone records origin/HEAD at the default branch it was cloned
+        // from. When the remote's default later moves to another branch, a
+        // plain fetch updates the tracking refs but leaves origin/HEAD
+        // naming the old default; fetch_origin must repoint it so the
+        // worktree is cut from the current default.
+        let base = std::env::temp_dir().join(format!("multicoder-git-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bare = base.join("bare.git");
+        let work = base.join("work");
+        let clone = base.join("clone");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        git(&bare, &["init", "--bare", "-b", "main"]).unwrap();
+        git(&work, &["init", "-b", "main"]).unwrap();
+        commit(&work, "init");
+        git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        git(&work, &["push", "origin", "main"]).unwrap();
+        // Clone while main is the default: origin/HEAD records main.
+        git(
+            &base,
+            &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            git(
+                &clone,
+                &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
+            )
+            .unwrap(),
+            "origin/main"
+        );
+        // The remote's default later moves to a new branch.
+        git(&work, &["checkout", "-qb", "master"]).unwrap();
+        commit(&work, "master tip");
+        git(&work, &["push", "origin", "master"]).unwrap();
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/master"]).unwrap();
+        // The clone's cached origin/HEAD is stale: default_branch still
+        // names the old default until fetch_origin repoints it.
+        assert_eq!(default_branch(&clone).unwrap(), "origin/main");
+        fetch_origin(&clone).unwrap();
+        assert_eq!(default_branch(&clone).unwrap(), "origin/master");
+
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
