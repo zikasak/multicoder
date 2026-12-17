@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use claude_codes::{ClaudeModel, EffortLevel};
 use gpui::{
-    AnyElement, App, Context, DefiniteLength, Entity, FocusHandle, Focusable, MouseButton,
+    AnyElement, App, Bounds, Context, DefiniteLength, Entity, FocusHandle, Focusable, MouseButton,
     MouseDownEvent, PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, SharedString,
-    Window, anchored, deferred, div, point, prelude::*, px, rgb,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, anchored, deferred, div, point,
+    prelude::*, px, rgb, size,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -19,6 +20,7 @@ use crate::markdown;
 use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
+use crate::settings::{Defaults, SettingsView};
 use crate::store::{Store, StoredAgent, StoredMessageKind, StoredRole, StoredWorktree};
 use crate::text_area::{
     ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
@@ -111,7 +113,7 @@ impl AgentKind {
 
 /// The model a conversation runs when its agent starts.
 #[derive(Clone, PartialEq)]
-enum AgentModel {
+pub(crate) enum AgentModel {
     /// A Claude Code model, chosen from the CLI's model list.
     Claude {
         model: ClaudeModel,
@@ -135,7 +137,7 @@ impl AgentModel {
     }
 
     /// The thinking effort this model runs with.
-    fn thinking(&self) -> ThinkingEffort {
+    pub(crate) fn thinking(&self) -> ThinkingEffort {
         match self {
             Self::Claude { thinking, .. } | Self::Pi { thinking, .. } => *thinking,
         }
@@ -150,7 +152,7 @@ impl AgentModel {
     }
 
     /// The same model with a different thinking effort.
-    fn with_thinking(&self, thinking: ThinkingEffort) -> Self {
+    pub(crate) fn with_thinking(&self, thinking: ThinkingEffort) -> Self {
         match self {
             Self::Claude { model, .. } => Self::Claude {
                 model: model.clone(),
@@ -206,7 +208,8 @@ fn pi_thinking_level(thinking: ThinkingEffort) -> &'static str {
 }
 
 /// The state of pi's model catalog while the model picker fills.
-enum PiModelsState {
+#[derive(Clone)]
+pub(crate) enum PiModelsState {
     NotLoaded,
     Loading,
     Loaded(Vec<PiModel>),
@@ -467,8 +470,14 @@ impl Conversation {
         }
     }
 
-    fn untitled(cx: &mut App) -> Self {
-        Self::new("New conversation", Vec::new(), default_model(), cx)
+    fn untitled(defaults: &Defaults, cx: &mut App) -> Self {
+        // The conversation begins on the defaults; its own pickers change
+        // them from here on.
+        let mut conversation =
+            Self::new("New conversation", Vec::new(), defaults.agent.clone(), cx);
+        conversation.permissions = defaults.permissions;
+        conversation.worktree = defaults.worktree;
+        conversation
     }
 
     fn in_worktree(
@@ -612,17 +621,8 @@ struct ContextMenu {
     position: Point<Pixels>,
 }
 
-/// The model a new conversation runs until its picker changes it: Claude's
-/// floating `sonnet` alias, with no extended thinking.
-fn default_model() -> AgentModel {
-    AgentModel::Claude {
-        model: ClaudeModel::Sonnet,
-        thinking: ThinkingEffort::Off,
-    }
-}
-
 /// A conversation's current model as the store writes it.
-fn stored_agent(model: &AgentModel) -> StoredAgent {
+pub(crate) fn stored_agent(model: &AgentModel) -> StoredAgent {
     match model {
         AgentModel::Claude { model, thinking } => StoredAgent::Claude {
             model: model.clone(),
@@ -641,7 +641,7 @@ fn stored_agent(model: &AgentModel) -> StoredAgent {
 }
 
 /// A stored agent selection as the workspace's runtime model.
-fn agent_model_from_stored(stored: StoredAgent) -> AgentModel {
+pub(crate) fn agent_model_from_stored(stored: StoredAgent) -> AgentModel {
     match stored {
         StoredAgent::Claude { model, thinking } => AgentModel::Claude { model, thinking },
         StoredAgent::Pi {
@@ -659,6 +659,9 @@ fn agent_model_from_stored(stored: StoredAgent) -> AgentModel {
 pub struct Workspace {
     /// The database every project, conversation and message is written to.
     store: Store,
+    /// The settings new conversations start with, edited in the settings
+    /// window.
+    pub(crate) defaults: Defaults,
     projects: Vec<Project>,
     selected: Option<Selection>,
     /// Numbers worktree branches; seeded from the highest stored number.
@@ -691,6 +694,7 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::open();
         let projects = Self::load_projects(&store, cx);
+        let defaults = Defaults::from_stored(&store.load_defaults());
         // The most recently added project opens selected, with its first
         // conversation; a store with nothing in it simply starts empty.
         let selected = (!projects.is_empty()).then_some(Selection {
@@ -700,6 +704,7 @@ impl Workspace {
         let worktree_count = Self::seed_worktree_count(&projects);
         let workspace = Self {
             store,
+            defaults,
             projects,
             selected,
             worktree_count,
@@ -1234,6 +1239,33 @@ impl Workspace {
         .detach();
     }
 
+    /// Opens the settings window, or brings the open one to the front —
+    /// one settings window at a time.
+    pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = cx
+            .windows()
+            .into_iter()
+            .find_map(|handle| handle.downcast::<SettingsView>())
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let workspace = cx.entity();
+        let bounds = Bounds::centered(None, size(px(560.), px(640.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Settings".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| SettingsView::new(workspace.clone(), window, cx)),
+        )
+        .detach_and_log_err(cx);
+    }
+
     fn add_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // A folder that is already open just gets focused.
         if let Some(ix) = self
@@ -1264,7 +1296,7 @@ impl Workspace {
         }
 
         let db_id = self.store.insert_project(&path).unwrap_or(0);
-        let mut conversation = Conversation::untitled(cx);
+        let mut conversation = Conversation::untitled(&self.defaults, cx);
         conversation.db_id = self
             .store
             .insert_conversation(
@@ -1294,7 +1326,7 @@ impl Workspace {
             return;
         };
         let project_id = target.db_id;
-        let mut conversation = Conversation::untitled(cx);
+        let mut conversation = Conversation::untitled(&self.defaults, cx);
         conversation.db_id = self
             .store
             .insert_conversation(
@@ -1618,6 +1650,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Applies a change to the settings new conversations start with and
+    /// remembers it, the way every other setting here applies at once.
+    pub(crate) fn change_defaults(
+        &mut self,
+        change: impl FnOnce(&mut Defaults),
+        cx: &mut Context<Self>,
+    ) {
+        change(&mut self.defaults);
+        self.store.save_defaults(&self.defaults.to_stored());
+        cx.notify();
+    }
+
     /// Passes the user's verdict on a pending tool call to the agent.
     fn answer_approval(
         &mut self,
@@ -1896,6 +1940,11 @@ impl Workspace {
         rails
     }
 
+    /// pi's model catalog state, read by the settings window's model list.
+    pub(crate) fn pi_models(&self) -> &PiModelsState {
+        &self.pi_models
+    }
+
     fn pi_providers(&self) -> Vec<SharedString> {
         match &self.pi_models {
             PiModelsState::Loaded(models) => self.pi_providers_from(models),
@@ -2090,7 +2139,7 @@ impl Workspace {
 
     /// Fills pi's model catalog once, on a background task, the first time
     /// the model picker needs it.
-    fn ensure_pi_models_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_pi_models_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.pi_models, PiModelsState::NotLoaded) {
             return;
         }
@@ -2587,6 +2636,20 @@ impl Workspace {
         if let Some(footer) = self.render_update_footer(cx) {
             sidebar = sidebar.child(footer);
         }
+        // The settings row pins to the very bottom, the way a macOS app
+        // keeps its settings entry; cmd-, opens the same window.
+        sidebar = sidebar.child(
+            div()
+                .id("open-settings")
+                .px_3()
+                .py_1p5()
+                .text_xs()
+                .text_color(rgb(0x6c7086))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(0xa6adc8)))
+                .child("⚙ Settings")
+                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+        );
         sidebar
     }
 
@@ -3287,7 +3350,7 @@ impl Workspace {
     }
 
     /// The Claude models offered in the picker, floating aliases first.
-    fn claude_model_choices() -> [ClaudeModel; 8] {
+    pub(crate) fn claude_model_choices() -> [ClaudeModel; 8] {
         [
             ClaudeModel::Sonnet,
             ClaudeModel::Opus,

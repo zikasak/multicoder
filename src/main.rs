@@ -4,6 +4,7 @@ mod markdown;
 mod permissions;
 mod pi;
 mod scrollbar;
+mod settings;
 mod shell_env;
 mod store;
 mod text_area;
@@ -19,7 +20,7 @@ use gpui_platform::application;
 
 use workspace::Workspace;
 
-actions!(multicoder, [Quit]);
+actions!(multicoder, [Quit, OpenSettings]);
 
 fn main() {
     // Before anything spawns a thread: a GUI-launched app has launchd's
@@ -33,7 +34,10 @@ fn main() {
         updater::cleanup_after_update();
 
         text_area::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -57,6 +61,12 @@ fn main() {
                 if let Some(prompt) = workspace.read(cx).prompt_focus_handle(cx) {
                     window.focus(&prompt, cx);
                 }
+                // cmd-, opens the settings window, the way a macOS app's
+                // menu would.
+                let entity = workspace.clone();
+                cx.on_action(move |_: &OpenSettings, cx| {
+                    entity.update(cx, |workspace, cx| workspace.open_settings(cx));
+                });
                 workspace
             },
         )
