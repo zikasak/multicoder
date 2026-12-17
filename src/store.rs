@@ -36,7 +36,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -117,6 +117,23 @@ ALTER TABLE messages ADD COLUMN thinking TEXT;
 /// loads as the thinking block followed by the reply.
 const SCHEMA_V7: &str = "
 ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+";
+
+/// Schema version 8: the settings new conversations start with — the agent
+/// and model they run, the permission mode, and whether they run in a
+/// worktree. One row, edited through the settings window; an upgrade finds
+/// no row and reads the built-in defaults until the user changes one.
+const SCHEMA_V8: &str = "
+CREATE TABLE defaults (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    agent_kind   TEXT    NOT NULL DEFAULT 'claude',
+    claude_model TEXT,
+    pi_provider  TEXT,
+    pi_model     TEXT,
+    thinking     TEXT    NOT NULL DEFAULT 'off',
+    permissions  TEXT    NOT NULL DEFAULT 'supervised',
+    worktree     INTEGER NOT NULL DEFAULT 0
+);
 ";
 
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
@@ -236,6 +253,33 @@ pub struct StoredConversation {
     pub permissions: Permissions,
     /// Oldest first.
     pub messages: Vec<StoredMessage>,
+}
+
+/// The settings new conversations start with, edited in the settings
+/// window. Mirrors the workspace's `Defaults`; unknown values read as the
+/// built-in defaults rather than failing the load.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredDefaults {
+    /// The agent and model a new conversation runs, thinking level included.
+    pub agent: StoredAgent,
+    /// What a new conversation's agent may do without asking.
+    pub permissions: Permissions,
+    /// Whether a new conversation runs in a worktree instead of the project
+    /// folder.
+    pub worktree: bool,
+}
+
+impl Default for StoredDefaults {
+    fn default() -> Self {
+        Self {
+            agent: StoredAgent::Claude {
+                model: ClaudeModel::Sonnet,
+                thinking: ThinkingEffort::Off,
+            },
+            permissions: Permissions::default(),
+            worktree: false,
+        }
+    }
 }
 
 /// A stored project with its conversations, most recent first.
@@ -651,6 +695,94 @@ impl Store {
         }
     }
 
+    /// The settings new conversations start with: the stored row, or the
+    /// built-in defaults when nothing is stored yet or the store is
+    /// disabled.
+    pub fn load_defaults(&self) -> StoredDefaults {
+        let Some(conn) = self.conn.as_ref() else {
+            return StoredDefaults::default();
+        };
+        let result = conn.query_row(
+            "SELECT agent_kind, claude_model, pi_provider, pi_model, thinking, \
+             permissions, worktree FROM defaults WHERE id = 1",
+            [],
+            |row| {
+                let claude_model: Option<String> = row.get("claude_model")?;
+                let pi_provider: Option<String> = row.get("pi_provider")?;
+                let pi_model: Option<String> = row.get("pi_model")?;
+                let thinking = thinking_from_str(&row.get::<_, String>("thinking")?);
+                let agent = match row.get::<_, String>("agent_kind")?.as_str() {
+                    "pi" => StoredAgent::Pi {
+                        provider: pi_provider.unwrap_or_default(),
+                        model: pi_model.unwrap_or_default(),
+                        thinking,
+                    },
+                    _ => StoredAgent::Claude {
+                        model: claude_model
+                            .map(|alias| ClaudeModel::from(alias.as_str()))
+                            .unwrap_or(ClaudeModel::Sonnet),
+                        thinking,
+                    },
+                };
+                Ok(StoredDefaults {
+                    agent,
+                    permissions: Permissions::parse(&row.get::<_, String>("permissions")?),
+                    worktree: row.get::<_, i64>("worktree")? != 0,
+                })
+            },
+        );
+        match result {
+            Ok(defaults) => defaults,
+            Err(err) => {
+                // No row yet, or one that cannot be read: the built-in
+                // defaults, never a hard failure.
+                if err != rusqlite::Error::QueryReturnedNoRows {
+                    Self::report("load defaults", &err);
+                }
+                StoredDefaults::default()
+            }
+        }
+    }
+
+    /// Remembers the settings new conversations start with.
+    pub fn save_defaults(&self, defaults: &StoredDefaults) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        let (claude_model, pi_provider, pi_model) = match &defaults.agent {
+            StoredAgent::Claude { model, .. } => (Some(model.cli_arg().to_string()), None, None),
+            StoredAgent::Pi {
+                provider, model, ..
+            } => (None, Some(provider.clone()), Some(model.clone())),
+        };
+        let result = conn.execute(
+            "INSERT INTO defaults \
+             (id, agent_kind, claude_model, pi_provider, pi_model, thinking, \
+              permissions, worktree) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET \
+                 agent_kind = excluded.agent_kind, \
+                 claude_model = excluded.claude_model, \
+                 pi_provider = excluded.pi_provider, \
+                 pi_model = excluded.pi_model, \
+                 thinking = excluded.thinking, \
+                 permissions = excluded.permissions, \
+                 worktree = excluded.worktree",
+            params![
+                defaults.agent.agent_kind(),
+                claude_model,
+                pi_provider,
+                pi_model,
+                thinking_to_str(defaults.agent.thinking()),
+                defaults.permissions.as_str(),
+                i64::from(defaults.worktree),
+            ],
+        );
+        if let Err(err) = result {
+            Self::report("save defaults", &err);
+        }
+    }
+
     /// Appends one message block to a conversation's history and marks
     /// the conversation as the most recently active.
     pub fn insert_message(
@@ -727,6 +859,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 7 {
         conn.execute_batch(SCHEMA_V7)?;
+    }
+    if version < 8 {
+        conn.execute_batch(SCHEMA_V8)?;
     }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -1115,7 +1250,36 @@ mod tests {
                 thinking: ThinkingEffort::Off,
             },
         );
+        assert_eq!(store.load_defaults(), StoredDefaults::default());
+        store.save_defaults(&StoredDefaults::default());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn defaults_round_trip_and_survive_a_restart() {
+        let (store, path) = temp_store("defaults");
+        // Nothing stored yet: the built-in defaults, Claude's floating
+        // `sonnet` alias, supervised, in the project folder.
+        assert_eq!(store.load_defaults(), StoredDefaults::default());
+
+        let defaults = StoredDefaults {
+            agent: StoredAgent::Pi {
+                provider: "omlx".into(),
+                model: "some-model".into(),
+                thinking: ThinkingEffort::High,
+            },
+            permissions: Permissions::FullAccess,
+            worktree: true,
+        };
+        store.save_defaults(&defaults);
+        // Saving twice must replace the row, not fail on the primary key.
+        store.save_defaults(&defaults);
+
+        // Reopen the same file, the way a restart would.
+        let store = Store::open_at(&path);
+        assert_eq!(store.load_defaults(), defaults);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
