@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/zikasak/multicoder/compare/v0.9.0...v0.10.0) (2026-12-17)
+
+
+### Features
+
+* **settings:** add a settings window for new-conversation defaults ([#42](https://github.com/zikasak/multicoder/issues/42)) ([221c21e](https://github.com/zikasak/multicoder/commit/221c21ef86d16b33dae09759bda99ca32bc32dcc))
+
 ## [0.9.0](https://github.com/zikasak/multicoder/compare/v0.8.0...v0.9.0) (2026-12-17)
 
 
