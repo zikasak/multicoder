@@ -131,6 +131,10 @@ pub enum PiEvent {
     Delta(String),
     /// Incremental thinking text for the turn in progress.
     Thinking(String),
+    /// The agent invoked a tool; the string names the tool. Tool calls
+    /// arrive where they happen in the turn, so blocks of any kind keep
+    /// the order the agent produced them in.
+    Tool(String),
     /// A tool call waits for the user; answer with [`PiSession::answer`].
     Approval(ApprovalRequest),
     /// The CLI finished the turn with its `agent_end` event.
@@ -544,9 +548,10 @@ async fn answer_prompt(
 /// Text arrives token by token as `message_update` frames carrying an
 /// incremental `text_delta`, and thinking the same way through
 /// `thinking_delta` — only when the run's thinking level is on and the
-/// model reasons. Tool activity is not shown yet. Provider failures arrive
-/// as an assistant message with stop reason `error` — reported, then the
-/// run is read to its end like any other.
+/// model reasons. Tool calls arrive as [`PiEvent::Tool`] where their
+/// execution starts. Provider failures arrive as an assistant message
+/// with stop reason `error` — reported, then the run is read to its end
+/// like any other.
 async fn run_turn(client: &mut PiProcess, prompt: &str, channels: &mut Channels) -> Turn {
     let ack = match client
         .request(RpcCommand::Prompt {
@@ -614,6 +619,16 @@ async fn run_turn(client: &mut PiProcess, prompt: &str, channels: &mut Channels)
                             .unwrap_or("(no error message)")
                     )));
                 }
+            }
+            // Nested calls — another tool's, through `ctx.executeTool()` —
+            // belong to that tool's own work and stay out of the
+            // conversation's stream.
+            Ok(Some(PiFrame::ToolExecutionStart {
+                tool_name,
+                parent_tool_call_id: None,
+                ..
+            })) => {
+                let _ = channels.events.send(PiEvent::Tool(tool_name.clone()));
             }
             Ok(Some(PiFrame::Unknown {
                 event_type,
@@ -722,7 +737,7 @@ mod tests {
                         failed = Some(err);
                         break;
                     }
-                    PiEvent::TurnStart | PiEvent::Thinking(_) => {}
+                    PiEvent::TurnStart | PiEvent::Thinking(_) | PiEvent::Tool(_) => {}
                     PiEvent::Approval(request) => {
                         session.answer(&request.id, allow);
                         approvals.push(request);
