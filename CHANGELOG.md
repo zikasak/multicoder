@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/zikasak/multicoder/compare/v0.8.0...v0.9.0) (2026-12-17)
+
+
+### Features
+
+* **markdown:** make links in agent replies clickable ([#40](https://github.com/zikasak/multicoder/issues/40)) ([8539965](https://github.com/zikasak/multicoder/commit/853996575067ca853fbb7398c07debae999164c7))
+
 ## [0.8.0](https://github.com/zikasak/multicoder/compare/v0.7.0...v0.8.0) (2026-12-17)
 
 
