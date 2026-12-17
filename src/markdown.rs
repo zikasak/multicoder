@@ -17,13 +17,16 @@
 //! with per-range styles, the way a browser renders a `<p>`. Combining two
 //! inline styles (bold *and* italic) keeps only the innermost one; markdown
 //! output rarely nests them, and the trade keeps the run model flat.
+//! Paragraphs that contain links render inside [`InteractiveText`], which
+//! hit-tests clicks against the link ranges and opens them in the browser.
 
 use std::ops::Range;
 
 use gpui::{
     AnyElement, ElementId, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
-    IntoElement as _, ParentElement, SharedString, StatefulInteractiveElement as _,
-    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, px, rgb,
+    InteractiveText, IntoElement as _, ParentElement, SharedString,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled, StyledText, UnderlineStyle, div,
+    px, rgb,
 };
 use pulldown_cmark::{
     CodeBlockKind, Event, HeadingLevel, Options, Parser as CmarkParser, Tag, TagEnd,
@@ -78,6 +81,9 @@ enum InlineKind {
 struct Chunk {
     text: String,
     kind: InlineKind,
+    /// Where the run points: a link's destination, or an image's URL. Only
+    /// link runs carry one.
+    url: Option<String>,
 }
 
 /// One row of a table: its cells, each cell inline content. `header` marks
@@ -270,14 +276,17 @@ impl<'a> Markdown<'a> {
                 Event::Text(text) => chunks.push(Chunk {
                     text: text.to_string(),
                     kind: InlineKind::Plain,
+                    url: None,
                 }),
                 Event::Code(text) => chunks.push(Chunk {
                     text: text.to_string(),
                     kind: InlineKind::Code,
+                    url: None,
                 }),
                 Event::SoftBreak | Event::HardBreak => chunks.push(Chunk {
                     text: "\n".into(),
                     kind: InlineKind::Plain,
+                    url: None,
                 }),
                 Event::Start(Tag::Strong) => {
                     let inner = self.parse_inline();
@@ -294,14 +303,22 @@ impl<'a> Markdown<'a> {
                     self.expect_end();
                     chunks.extend(Self::retag(inner, InlineKind::Strike));
                 }
-                Event::Start(Tag::Link { .. }) => {
+                Event::Start(Tag::Link { dest_url, .. }) => {
                     let inner = self.parse_inline();
                     self.expect_end();
-                    chunks.extend(Self::retag(inner, InlineKind::Link));
+                    // Links cannot nest, so every chunk of the run shares
+                    // the link's destination.
+                    let url = dest_url.to_string();
+                    let mut retagged = Self::retag(inner, InlineKind::Link);
+                    for chunk in &mut retagged {
+                        chunk.url = Some(url.clone());
+                    }
+                    chunks.extend(retagged);
                 }
                 Event::Start(Tag::Image { dest_url, .. }) => {
                     // Images are not loaded; show the alt text, or the URL
-                    // when the image has none, styled like a link.
+                    // when the image has none, styled like a link — and
+                    // clicking it opens the image URL.
                     let inner = self.parse_inline();
                     self.expect_end();
                     let label: String = inner.iter().map(|chunk| chunk.text.as_str()).collect();
@@ -313,6 +330,7 @@ impl<'a> Markdown<'a> {
                     chunks.push(Chunk {
                         text: label,
                         kind: InlineKind::Link,
+                        url: Some(dest_url.to_string()),
                     });
                 }
                 // Inline HTML, math, footnote references and unknown inline
@@ -325,6 +343,7 @@ impl<'a> Markdown<'a> {
                 Event::TaskListMarker(checked) => chunks.push(Chunk {
                     text: if checked { "☑ " } else { "☐ " }.into(),
                     kind: InlineKind::Plain,
+                    url: None,
                 }),
                 // Inline HTML, math, footnote references and unknown inline
                 // tags are skipped; their text children still render.
@@ -643,7 +662,8 @@ fn render_blocks(blocks: &[Block]) -> AnyElement {
         .into_any_element()
 }
 
-/// One wrapping text flow with a style per markdown run.
+/// One wrapping text flow with a style per markdown run. Link runs become
+/// clickable ranges that open their destination in the browser.
 fn inline_element(chunks: &[Chunk]) -> AnyElement {
     if chunks.is_empty() {
         return div().into_any_element();
@@ -651,6 +671,8 @@ fn inline_element(chunks: &[Chunk]) -> AnyElement {
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut mono: Vec<(Range<usize>, SharedString)> = Vec::new();
+    let mut link_ranges: Vec<Range<usize>> = Vec::new();
+    let mut link_urls: Vec<String> = Vec::new();
     for chunk in chunks {
         if chunk.text.is_empty() {
             continue;
@@ -658,6 +680,21 @@ fn inline_element(chunks: &[Chunk]) -> AnyElement {
         let start = text.len();
         text.push_str(&chunk.text);
         let range = start..text.len();
+        if chunk.kind == InlineKind::Link
+            && let Some(url) = &chunk.url
+        {
+            // Adjacent runs of one link merge into a single clickable
+            // range, so a click on their shared boundary still counts.
+            match link_ranges.last_mut() {
+                Some(last) if last.end == start && link_urls.last() == Some(url) => {
+                    *last = range.clone();
+                }
+                _ => {
+                    link_ranges.push(range.clone());
+                    link_urls.push(url.clone());
+                }
+            }
+        }
         let style = match chunk.kind {
             InlineKind::Plain => continue,
             InlineKind::Strong => HighlightStyle {
@@ -695,9 +732,22 @@ fn inline_element(chunks: &[Chunk]) -> AnyElement {
         };
         highlights.push((range, style));
     }
-    StyledText::new(text)
+    let element_id = ElementId::from(hash_code(&text));
+    let styled = StyledText::new(text)
         .with_highlights(highlights)
-        .with_font_family_overrides(mono)
+        .with_font_family_overrides(mono);
+    if link_ranges.is_empty() {
+        return styled.into_any_element();
+    }
+    // The element id is a hash of the paragraph text: state keyed by it is
+    // stable across frames while the text is, which is what lets a click
+    // span a mousedown/mouseup refresh.
+    InteractiveText::new(element_id, styled)
+        .on_click(link_ranges, move |ix, _window, cx| {
+            if let Some(url) = link_urls.get(ix) {
+                cx.open_url(url);
+            }
+        })
         .into_any_element()
 }
 
@@ -794,47 +844,58 @@ trailing paragraph
             Block::Paragraph(vec![
                 Chunk {
                     text: "Intro ".into(),
-                    kind: InlineKind::Plain
+                    kind: InlineKind::Plain,
+                    url: None,
                 },
                 Chunk {
                     text: "bold".into(),
-                    kind: InlineKind::Strong
+                    kind: InlineKind::Strong,
+                    url: None,
                 },
                 Chunk {
                     text: " and ".into(),
-                    kind: InlineKind::Plain
+                    kind: InlineKind::Plain,
+                    url: None,
                 },
                 Chunk {
                     text: "em".into(),
-                    kind: InlineKind::Emphasis
+                    kind: InlineKind::Emphasis,
+                    url: None,
                 },
                 Chunk {
                     text: " and ".into(),
-                    kind: InlineKind::Plain
+                    kind: InlineKind::Plain,
+                    url: None,
                 },
                 Chunk {
                     text: "code".into(),
-                    kind: InlineKind::Code
+                    kind: InlineKind::Code,
+                    url: None,
                 },
                 Chunk {
                     text: " and ".into(),
-                    kind: InlineKind::Plain
+                    kind: InlineKind::Plain,
+                    url: None,
                 },
                 Chunk {
                     text: "gone".into(),
-                    kind: InlineKind::Strike
+                    kind: InlineKind::Strike,
+                    url: None,
                 },
                 Chunk {
                     text: " and ".into(),
-                    kind: InlineKind::Plain
+                    kind: InlineKind::Plain,
+                    url: None,
                 },
                 Chunk {
                     text: "link".into(),
-                    kind: InlineKind::Link
+                    kind: InlineKind::Link,
+                    url: Some("https://example.com".into()),
                 },
                 Chunk {
                     text: ".".into(),
-                    kind: InlineKind::Plain
+                    kind: InlineKind::Plain,
+                    url: None,
                 },
             ])
         );
@@ -849,19 +910,22 @@ trailing paragraph
                 items: vec![
                     vec![Block::Paragraph(vec![Chunk {
                         text: "first".into(),
-                        kind: InlineKind::Plain
+                        kind: InlineKind::Plain,
+                        url: None,
                     }])],
                     vec![
                         Block::Paragraph(vec![Chunk {
                             text: "second".into(),
-                            kind: InlineKind::Plain
+                            kind: InlineKind::Plain,
+                            url: None,
                         }]),
                         Block::List {
                             ordered: false,
                             start: None,
                             items: vec![vec![Block::Paragraph(vec![Chunk {
                                 text: "nested".into(),
-                                kind: InlineKind::Plain
+                                kind: InlineKind::Plain,
+                                url: None,
                             }])]],
                         },
                     ],
@@ -876,11 +940,13 @@ trailing paragraph
                 items: vec![
                     vec![Block::Paragraph(vec![Chunk {
                         text: "one".into(),
-                        kind: InlineKind::Plain
+                        kind: InlineKind::Plain,
+                        url: None,
                     }])],
                     vec![Block::Paragraph(vec![Chunk {
                         text: "three".into(),
-                        kind: InlineKind::Plain
+                        kind: InlineKind::Plain,
+                        url: None,
                     }])],
                 ],
             }
@@ -902,11 +968,13 @@ trailing paragraph
             Block::Quote(vec![Block::Paragraph(vec![
                 Chunk {
                     text: "quoted ".into(),
-                    kind: InlineKind::Plain
+                    kind: InlineKind::Plain,
+                    url: None,
                 },
                 Chunk {
                     text: "text".into(),
-                    kind: InlineKind::Strong
+                    kind: InlineKind::Strong,
+                    url: None,
                 },
             ])])
         );
@@ -920,11 +988,13 @@ trailing paragraph
                     cells: vec![
                         vec![Chunk {
                             text: "a".into(),
-                            kind: InlineKind::Plain
+                            kind: InlineKind::Plain,
+                            url: None,
                         }],
                         vec![Chunk {
                             text: "b".into(),
-                            kind: InlineKind::Plain
+                            kind: InlineKind::Plain,
+                            url: None,
                         }],
                     ],
                 },
@@ -933,11 +1003,13 @@ trailing paragraph
                     cells: vec![
                         vec![Chunk {
                             text: "1".into(),
-                            kind: InlineKind::Plain
+                            kind: InlineKind::Plain,
+                            url: None,
                         }],
                         vec![Chunk {
                             text: "2".into(),
-                            kind: InlineKind::Plain
+                            kind: InlineKind::Plain,
+                            url: None,
                         }],
                     ],
                 },
@@ -949,9 +1021,63 @@ trailing paragraph
             blocks[9],
             Block::Paragraph(vec![Chunk {
                 text: "trailing paragraph".into(),
-                kind: InlineKind::Plain
+                kind: InlineKind::Plain,
+                url: None,
             }])
         );
+    }
+
+    /// Links and images carry their destination, so the renderer can make
+    /// them clickable; runs inside a link (bold, code) all share it.
+    #[test]
+    fn links_and_images_carry_their_destination() {
+        let blocks = parse(
+            "\
+[link](https://example.com) and **bold [in link](https://nested.dev)** and <https://autolink.dev>
+
+![img](https://x.y/i.png) and ![](https://bare.dev/i.png)
+",
+        );
+
+        let Block::Paragraph(chunks) = &blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(chunks[0].text, "link");
+        assert_eq!(chunks[0].url.as_deref(), Some("https://example.com"));
+        // The autolink at the end of the paragraph.
+        let autolink = chunks.last().expect("autolink chunk");
+        assert_eq!(autolink.kind, InlineKind::Link);
+        assert_eq!(autolink.url.as_deref(), Some("https://autolink.dev"));
+
+        // A run nested in a link keeps the link's destination.
+        let nested = chunks
+            .iter()
+            .find(|chunk| chunk.text == "in link")
+            .expect("nested link chunk");
+        assert_eq!(nested.url.as_deref(), Some("https://nested.dev"));
+
+        // Images point at their URL; an image without alt text falls back to
+        // showing the URL, still clickable.
+        let Block::Paragraph(images) = &blocks[1] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(images[0].text, "img");
+        assert_eq!(images[0].url.as_deref(), Some("https://x.y/i.png"));
+        let bare = images
+            .iter()
+            .find(|chunk| chunk.kind == InlineKind::Link && chunk.text.starts_with("https://"))
+            .expect("bare image chunk");
+        assert_eq!(bare.url.as_deref(), Some("https://bare.dev/i.png"));
+    }
+
+    /// Plain runs never carry a URL, so non-link text stays non-clickable.
+    #[test]
+    fn plain_runs_have_no_destination() {
+        let blocks = parse("just **plain** text");
+        let Block::Paragraph(chunks) = &blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert!(chunks.iter().all(|chunk| chunk.url.is_none()));
     }
 
     /// Content after a block must not be swallowed by it: a paragraph, list
@@ -984,7 +1110,8 @@ after
             blocks[4],
             Block::Paragraph(vec![Chunk {
                 text: "after".into(),
-                kind: InlineKind::Plain
+                kind: InlineKind::Plain,
+                url: None,
             }])
         );
     }
