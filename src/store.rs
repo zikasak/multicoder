@@ -36,7 +36,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -110,6 +110,15 @@ const SCHEMA_V6: &str = "
 ALTER TABLE messages ADD COLUMN thinking TEXT;
 ";
 
+/// Schema version 7: what an assistant block holds — a reply, a thinking
+/// block, or a tool call — so a turn's blocks persist in the order the
+/// agent produced them instead of grouped. Rows written before the column
+/// existed read as replies, and one carrying thinking with its reply
+/// loads as the thinking block followed by the reply.
+const SCHEMA_V7: &str = "
+ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+";
+
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
 /// `AgentModel`; the strings are the crate's own model aliases, so an alias
 /// that resolves to a newer model in a later CLI keeps working.
@@ -141,6 +150,33 @@ impl StoredAgent {
     }
 }
 
+/// What a message block holds. Unknown kinds read as a reply rather than
+/// failing the load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredMessageKind {
+    Text,
+    Thinking,
+    Tool,
+}
+
+impl StoredMessageKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thinking => "thinking",
+            Self::Tool => "tool",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "thinking" => Self::Thinking,
+            "tool" => Self::Tool,
+            _ => Self::Text,
+        }
+    }
+}
+
 /// Who wrote a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredRole {
@@ -164,13 +200,13 @@ impl StoredRole {
     }
 }
 
-/// One stored message.
+/// One stored message block: a user prompt, or one piece of the agent's
+/// output in the order it was produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredMessage {
     pub role: StoredRole,
+    pub kind: StoredMessageKind,
     pub text: String,
-    /// The agent's thinking that led to this message, when it had any.
-    pub thinking: Option<String>,
 }
 
 /// Where a conversation's agent works: the worktree checkout it runs in,
@@ -381,7 +417,7 @@ impl Store {
 
         let mut message_rows = conn
             .prepare(
-                "SELECT role, text, thinking FROM messages \
+                "SELECT role, text, kind, thinking FROM messages \
                  WHERE conversation_id = ?1 ORDER BY id",
             )
             .expect("store: message query");
@@ -389,15 +425,32 @@ impl Store {
             for conversation in &mut project.conversations {
                 let found = message_rows
                     .query_map(params![conversation.id], |row| {
-                        Ok(StoredMessage {
-                            role: StoredRole::parse(&row.get::<_, String>("role")?),
-                            text: row.get("text")?,
-                            thinking: row.get("thinking")?,
-                        })
+                        let role = StoredRole::parse(&row.get::<_, String>("role")?);
+                        let kind = StoredMessageKind::parse(&row.get::<_, String>("kind")?);
+                        let text: String = row.get("text")?;
+                        let mut messages = Vec::new();
+                        // A row written before blocks were stored
+                        // separately carries the thinking with its reply;
+                        // expand it into the thinking block followed by
+                        // the reply, the order the pair rendered in.
+                        if let Some(thinking) = row
+                            .get::<_, Option<String>>("thinking")?
+                            .filter(|thinking| !thinking.trim().is_empty())
+                        {
+                            messages.push(StoredMessage {
+                                role: StoredRole::Assistant,
+                                kind: StoredMessageKind::Thinking,
+                                text: thinking,
+                            });
+                        }
+                        if !text.trim().is_empty() {
+                            messages.push(StoredMessage { role, kind, text });
+                        }
+                        Ok(messages)
                     })
                     .expect("store: message query");
-                for message in found.flatten() {
-                    conversation.messages.push(message);
+                for messages in found.flatten() {
+                    conversation.messages.extend(messages);
                 }
             }
         }
@@ -598,23 +651,22 @@ impl Store {
         }
     }
 
-    /// Appends a message to a conversation's history and marks the
-    /// conversation as the most recently active. `thinking` is the agent's
-    /// reasoning that led to it, when there was any.
+    /// Appends one message block to a conversation's history and marks
+    /// the conversation as the most recently active.
     pub fn insert_message(
         &self,
         conversation_id: i64,
         role: StoredRole,
+        kind: StoredMessageKind,
         text: &str,
-        thinking: Option<&str>,
     ) {
         let Some(conn) = self.conn.as_ref() else {
             return;
         };
         let result = conn.execute(
-            "INSERT INTO messages (conversation_id, role, text, thinking) \
+            "INSERT INTO messages (conversation_id, role, kind, text) \
              VALUES (?1, ?2, ?3, ?4)",
-            params![conversation_id, role.as_str(), text, thinking],
+            params![conversation_id, role.as_str(), kind.as_str(), text],
         );
         if let Err(err) = result {
             Self::report("insert message", &err);
@@ -673,6 +725,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if version < 6 {
         conn.execute_batch(SCHEMA_V6)?;
     }
+    if version < 7 {
+        conn.execute_batch(SCHEMA_V7)?;
+    }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     }
@@ -709,12 +764,23 @@ mod tests {
         let conversation = store
             .insert_conversation(project_id, "New conversation", &agent)
             .expect("conversation stored");
-        store.insert_message(conversation, StoredRole::User, "hello", None);
+        store.insert_message(
+            conversation,
+            StoredRole::User,
+            StoredMessageKind::Text,
+            "hello",
+        );
         store.insert_message(
             conversation,
             StoredRole::Assistant,
+            StoredMessageKind::Thinking,
+            "The user greeted me; answer briefly.",
+        );
+        store.insert_message(
+            conversation,
+            StoredRole::Assistant,
+            StoredMessageKind::Text,
             "hi there",
-            Some("The user greeted me; answer briefly."),
         );
         store.rename_conversation(conversation, "hello");
         store.set_conversation_worktree(
@@ -776,13 +842,18 @@ mod tests {
             vec![
                 StoredMessage {
                     role: StoredRole::User,
+                    kind: StoredMessageKind::Text,
                     text: "hello".into(),
-                    thinking: None,
                 },
                 StoredMessage {
                     role: StoredRole::Assistant,
+                    kind: StoredMessageKind::Thinking,
+                    text: "The user greeted me; answer briefly.".into(),
+                },
+                StoredMessage {
+                    role: StoredRole::Assistant,
+                    kind: StoredMessageKind::Text,
                     text: "hi there".into(),
-                    thinking: Some("The user greeted me; answer briefly.".into()),
                 },
             ]
         );
@@ -871,6 +942,69 @@ mod tests {
     }
 
     #[test]
+    fn legacy_combined_messages_load_as_ordered_blocks() {
+        // A database written before blocks were stored separately: a row
+        // carrying thinking with its reply must load as the thinking
+        // block followed by the reply, the order the pair rendered in.
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-store-migrate-v7-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for schema in [
+                SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+            ] {
+                conn.execute_batch(schema).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 6").unwrap();
+            conn.execute("INSERT INTO projects (path) VALUES ('/tmp/code/app')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (project_id, title, agent_kind, thinking, updated_at) \
+                 VALUES (1, 'old conversation', 'claude', 'off', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (conversation_id, role, text, thinking) \
+                 VALUES (1, 'user', 'the prompt', NULL), \
+                        (1, 'assistant', 'the reply', 'the thought')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open_at(&path);
+        let messages = &store.load_projects()[0].conversations[0].messages;
+        assert_eq!(
+            messages,
+            &vec![
+                StoredMessage {
+                    role: StoredRole::User,
+                    kind: StoredMessageKind::Text,
+                    text: "the prompt".into(),
+                },
+                StoredMessage {
+                    role: StoredRole::Assistant,
+                    kind: StoredMessageKind::Thinking,
+                    text: "the thought".into(),
+                },
+                StoredMessage {
+                    role: StoredRole::Assistant,
+                    kind: StoredMessageKind::Text,
+                    text: "the reply".into(),
+                },
+            ]
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn conversations_load_most_recently_active_first() {
         let (store, path) = temp_store("ordering");
         let project_id = store
@@ -922,7 +1056,7 @@ mod tests {
         let second = store.insert_conversation(kept, "second", &agent).unwrap();
         let other = store.insert_conversation(gone, "other", &agent).unwrap();
         for id in [first, second, other] {
-            store.insert_message(id, StoredRole::User, "hello", None);
+            store.insert_message(id, StoredRole::User, StoredMessageKind::Text, "hello");
         }
 
         store.delete_conversation(first);
@@ -969,7 +1103,7 @@ mod tests {
                 )
                 .is_none()
         );
-        store.insert_message(1, StoredRole::User, "hello", None);
+        store.insert_message(1, StoredRole::User, StoredMessageKind::Text, "hello");
         store.rename_conversation(1, "t");
         store.touch_conversation(1);
         store.set_conversation_worktree(1, None);

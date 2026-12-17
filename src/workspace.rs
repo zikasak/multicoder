@@ -19,7 +19,7 @@ use crate::markdown;
 use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
-use crate::store::{Store, StoredAgent, StoredRole, StoredWorktree};
+use crate::store::{Store, StoredAgent, StoredMessageKind, StoredRole, StoredWorktree};
 use crate::text_area::{
     ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
     ThinkingEffort, ToggleSelector, model_modal,
@@ -43,12 +43,52 @@ enum Role {
     Assistant,
 }
 
+/// What an assistant block holds. Blocks stay in the order the agent
+/// produced them — a thinking block after a reply renders after it.
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    /// The reply text itself.
+    Text,
+    /// A piece of the agent's reasoning.
+    Thinking,
+    /// A tool call, named by the tool the agent invoked.
+    Tool,
+}
+
+impl From<BlockKind> for StoredMessageKind {
+    fn from(kind: BlockKind) -> Self {
+        match kind {
+            BlockKind::Text => Self::Text,
+            BlockKind::Thinking => Self::Thinking,
+            BlockKind::Tool => Self::Tool,
+        }
+    }
+}
+
+impl From<StoredMessageKind> for BlockKind {
+    fn from(kind: StoredMessageKind) -> Self {
+        match kind {
+            StoredMessageKind::Text => Self::Text,
+            StoredMessageKind::Thinking => Self::Thinking,
+            StoredMessageKind::Tool => Self::Tool,
+        }
+    }
+}
+
+/// One block of a conversation: a user prompt, or one piece of the
+/// agent's output.
 struct Message {
     role: Role,
+    /// Which kind of block this is; user messages are text.
+    kind: BlockKind,
     text: SharedString,
-    /// The agent's thinking that led to this message, when it had any.
-    /// Rendered above the text as a muted block.
-    thinking: Option<SharedString>,
+}
+
+/// One piece of the agent's output while its turn streams: what the
+/// block holds and the text accumulated for it so far.
+struct StreamBlock {
+    kind: BlockKind,
+    text: String,
 }
 
 /// Which coding agent drives a conversation.
@@ -364,11 +404,10 @@ struct Conversation {
     approvals: Vec<ApprovalRequest>,
     /// The conversation's agent session, started with its first prompt.
     agent: Option<Backend>,
-    /// Assistant text accumulating for the turn in progress.
-    streaming: Option<String>,
-    /// Thinking text accumulating for the turn in progress, streamed
-    /// ahead of the text it leads.
-    thinking: Option<String>,
+    /// The blocks the turn in progress has produced so far, in the order
+    /// the agent made them. `None` when no turn is running; an empty list
+    /// while the agent works before its first block arrives.
+    blocks: Option<Vec<StreamBlock>>,
     /// The model the CLI reports it is really running — the selected alias
     /// resolved to a concrete model — once its first response names it.
     reported_model: Option<SharedString>,
@@ -420,8 +459,7 @@ impl Conversation {
             permissions: Permissions::default(),
             approvals: Vec::new(),
             agent: None,
-            streaming: None,
-            thinking: None,
+            blocks: None,
             reported_model: None,
             scroll_handle: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
@@ -452,6 +490,29 @@ impl Conversation {
     fn with_worktree(mut self) -> Self {
         self.worktree = true;
         self
+    }
+
+    /// Folds one streamed piece into the turn in progress: a delta of
+    /// the kind just seen grows the last block, and anything else — and
+    /// every tool call — starts a new one, so the blocks keep the order
+    /// the agent produced them in.
+    fn push_stream(&mut self, kind: BlockKind, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let blocks = self.blocks.get_or_insert_with(Vec::new);
+        let grows_last =
+            kind != BlockKind::Tool && blocks.last().is_some_and(|last| last.kind == kind);
+        if grows_last {
+            if let Some(last) = blocks.last_mut() {
+                last.text.push_str(text);
+            }
+        } else {
+            blocks.push(StreamBlock {
+                kind,
+                text: text.to_string(),
+            });
+        }
     }
 
     /// The folder the conversation's agent works in.
@@ -694,12 +755,8 @@ impl Workspace {
                                     StoredRole::User => Role::User,
                                     StoredRole::Assistant => Role::Assistant,
                                 },
+                                kind: message.kind.into(),
                                 text: SharedString::from(message.text.clone()),
-                                thinking: message
-                                    .thinking
-                                    .as_deref()
-                                    .map(SharedString::from)
-                                    .filter(|thinking| !thinking.is_empty()),
                             })
                             .collect();
                         let mut conversation =
@@ -790,11 +847,15 @@ impl Workspace {
         }
         conversation.messages.push(Message {
             role: Role::User,
+            kind: BlockKind::Text,
             text: text.to_string().into(),
-            thinking: None,
         });
-        self.store
-            .insert_message(conversation.db_id, StoredRole::User, text, None);
+        self.store.insert_message(
+            conversation.db_id,
+            StoredRole::User,
+            StoredMessageKind::Text,
+            text,
+        );
         conversation.scroll_handle.scroll_to_bottom();
 
         // The conversation's agent session starts with its first prompt and
@@ -951,23 +1012,20 @@ impl Workspace {
         };
         match event {
             AgentEvent::Claude(ClaudeEvent::TurnStart) | AgentEvent::Pi(PiEvent::TurnStart) => {
-                Self::finalize_streaming(conversation, &self.store);
-                conversation.streaming = Some(String::new());
-                conversation.thinking = Some(String::new());
+                Self::finalize_blocks(conversation, &self.store);
+                conversation.blocks = Some(Vec::new());
             }
             AgentEvent::Claude(ClaudeEvent::Delta(text)) | AgentEvent::Pi(PiEvent::Delta(text)) => {
-                conversation
-                    .streaming
-                    .get_or_insert_with(String::new)
-                    .push_str(&text);
+                conversation.push_stream(BlockKind::Text, &text);
                 conversation.scroll_handle.scroll_to_bottom();
             }
             AgentEvent::Claude(ClaudeEvent::Thinking(text))
             | AgentEvent::Pi(PiEvent::Thinking(text)) => {
-                conversation
-                    .thinking
-                    .get_or_insert_with(String::new)
-                    .push_str(&text);
+                conversation.push_stream(BlockKind::Thinking, &text);
+                conversation.scroll_handle.scroll_to_bottom();
+            }
+            AgentEvent::Claude(ClaudeEvent::Tool(name)) | AgentEvent::Pi(PiEvent::Tool(name)) => {
+                conversation.push_stream(BlockKind::Tool, &name);
                 conversation.scroll_handle.scroll_to_bottom();
             }
             AgentEvent::Claude(ClaudeEvent::Model(model)) => {
@@ -979,54 +1037,57 @@ impl Workspace {
                 conversation.scroll_handle.scroll_to_bottom();
             }
             AgentEvent::Claude(ClaudeEvent::TurnDone) | AgentEvent::Pi(PiEvent::TurnDone) => {
-                Self::finalize_streaming(conversation, &self.store);
-                conversation.streaming = None;
-                conversation.thinking = None;
+                Self::finalize_blocks(conversation, &self.store);
+                conversation.blocks = None;
                 conversation.approvals.clear();
                 conversation.scroll_handle.scroll_to_bottom();
             }
             AgentEvent::Claude(ClaudeEvent::Failed(message))
             | AgentEvent::Pi(PiEvent::Failed(message)) => {
-                Self::finalize_streaming(conversation, &self.store);
-                conversation.streaming = None;
-                conversation.thinking = None;
+                Self::finalize_blocks(conversation, &self.store);
+                conversation.blocks = None;
                 conversation.approvals.clear();
                 let text = format!("⚠️ {message}");
                 conversation.messages.push(Message {
                     role: Role::Assistant,
+                    kind: BlockKind::Text,
                     text: text.clone().into(),
-                    thinking: None,
                 });
-                self.store
-                    .insert_message(conversation.db_id, StoredRole::Assistant, &text, None);
+                self.store.insert_message(
+                    conversation.db_id,
+                    StoredRole::Assistant,
+                    StoredMessageKind::Text,
+                    &text,
+                );
                 conversation.scroll_handle.scroll_to_bottom();
             }
         }
         cx.notify();
     }
 
-    /// Moves the text and thinking accumulated for the turn in progress
-    /// into the conversation's history, persisted like every other message.
-    /// A turn that only thought — no reply text — keeps its thinking as the
-    /// message's.
-    fn finalize_streaming(conversation: &mut Conversation, store: &Store) {
-        let text = conversation.streaming.take().unwrap_or_default();
-        let thinking = conversation.thinking.take().unwrap_or_default();
-        let thinking = (!thinking.trim().is_empty()).then_some(thinking);
-        if text.trim().is_empty() && thinking.is_none() {
+    /// Moves the turn in progress into the conversation's history, one
+    /// stored block per piece, so the order the agent produced them in
+    /// survives a restart. Blocks that streamed nothing are dropped.
+    fn finalize_blocks(conversation: &mut Conversation, store: &Store) {
+        let Some(blocks) = conversation.blocks.take() else {
             return;
+        };
+        for block in blocks {
+            if block.text.trim().is_empty() {
+                continue;
+            }
+            store.insert_message(
+                conversation.db_id,
+                StoredRole::Assistant,
+                block.kind.into(),
+                &block.text,
+            );
+            conversation.messages.push(Message {
+                role: Role::Assistant,
+                kind: block.kind,
+                text: block.text.into(),
+            });
         }
-        store.insert_message(
-            conversation.db_id,
-            StoredRole::Assistant,
-            &text,
-            thinking.as_deref(),
-        );
-        conversation.messages.push(Message {
-            role: Role::Assistant,
-            text: text.into(),
-            thinking: thinking.map(SharedString::from),
-        });
     }
 
     fn conversation(&self, selection: Selection) -> Option<&Conversation> {
@@ -1404,11 +1465,15 @@ impl Workspace {
                 let text = format!("⚠️ Could not create worktree: {err}");
                 conversation.messages.push(Message {
                     role: Role::Assistant,
+                    kind: BlockKind::Text,
                     text: text.clone().into(),
-                    thinking: None,
                 });
-                self.store
-                    .insert_message(start.db_id, StoredRole::Assistant, &text, None);
+                self.store.insert_message(
+                    start.db_id,
+                    StoredRole::Assistant,
+                    StoredMessageKind::Text,
+                    &text,
+                );
                 conversation.scroll_handle.scroll_to_bottom();
                 cx.notify();
                 return;
@@ -2665,19 +2730,17 @@ impl Workspace {
                         .child(message.text.clone()),
                 )
                 .into_any_element(),
-            Role::Assistant => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .children(
-                    message
-                        .thinking
-                        .as_deref()
-                        .filter(|thinking| !thinking.trim().is_empty())
-                        .map(Self::render_thinking),
-                )
-                .child(Self::render_assistant_text(&message.text))
-                .into_any_element(),
+            Role::Assistant => Self::render_block(message),
+        }
+    }
+
+    /// Renders one assistant block — reasoning, reply text or a tool call
+    /// — shared by the finished history and the turn still streaming.
+    fn render_block(message: &Message) -> AnyElement {
+        match message.kind {
+            BlockKind::Thinking => Self::render_thinking(&message.text),
+            BlockKind::Tool => Self::render_tool(&message.text),
+            BlockKind::Text => Self::render_assistant_text(&message.text),
         }
     }
 
@@ -2710,17 +2773,22 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The turn still streaming, rendered below the finished messages: the
-    /// thinking so far above the reply text taking shape under it, or a
-    /// working indicator while neither has arrived.
+    /// A tool call the agent made: a muted line sitting between the
+    /// blocks around it, in the order they were produced.
+    fn render_tool(name: &str) -> AnyElement {
+        div()
+            .text_sm()
+            .text_color(rgb(0x6c7086))
+            .child(format!("🔧 {name}"))
+            .into_any_element()
+    }
+
+    /// The turn still streaming, rendered below the finished messages:
+    /// its blocks in the order the agent produced them, or a working
+    /// indicator while none has arrived.
     fn render_streaming(conversation: &Conversation) -> Option<AnyElement> {
-        let streaming = conversation.streaming.as_ref()?;
-        let thinking = conversation
-            .thinking
-            .as_deref()
-            .filter(|thinking| !thinking.trim().is_empty())
-            .map(Self::render_thinking);
-        Some(if streaming.trim().is_empty() && thinking.is_none() {
+        let blocks = conversation.blocks.as_ref()?;
+        Some(if blocks.is_empty() {
             div()
                 .text_sm()
                 .text_color(rgb(0x6c7086))
@@ -2731,10 +2799,19 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .children(thinking)
-                .child(Self::render_assistant_text(streaming))
+                .children(blocks.iter().map(Self::render_stream_block))
                 .into_any_element()
         })
+    }
+
+    /// Renders one block of the turn still streaming, by its kind the
+    /// way [`Self::render_block`] renders the finished history's.
+    fn render_stream_block(block: &StreamBlock) -> AnyElement {
+        match block.kind {
+            BlockKind::Thinking => Self::render_thinking(&block.text),
+            BlockKind::Tool => Self::render_tool(&block.text),
+            BlockKind::Text => Self::render_assistant_text(&block.text),
+        }
     }
 
     /// Title bar of the main area: what the conversation is, which agent

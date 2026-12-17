@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use claude_codes::io::{ContentDelta, StreamEvent};
+use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent};
 use claude_codes::{
     AsyncClient, ClaudeCliBuilder, ClaudeInput, ClaudeModel, ClaudeOutput, ControlRequest,
     ControlRequestPayload, ControlResponse, ControlResponsePayload, EffortLevel, InitializeRequest,
@@ -51,6 +51,10 @@ pub enum ClaudeEvent {
     Delta(String),
     /// Incremental thinking text for the turn in progress.
     Thinking(String),
+    /// The agent invoked a tool; the string names the tool. Tool calls
+    /// arrive where they happen in the turn, so blocks of any kind keep
+    /// the order the agent produced them in.
+    Tool(String),
     /// The model the CLI is really running, as its first response names
     /// it: the selected alias resolved to a concrete model.
     Model(String),
@@ -456,7 +460,8 @@ async fn initialize(client: &mut AsyncClient) -> Result<(), String> {
 /// Text and thinking arrive token by token as `stream_event` deltas. The
 /// complete `assistant` frames that duplicate them — and carry subagent
 /// narration, which doesn't stream — are skipped, so the live deltas are the
-/// only source. Tool activity is not shown yet.
+/// only source. Tool calls arrive as [`ClaudeEvent::Tool`] where their
+/// content block starts.
 async fn run_turn(
     client: &mut AsyncClient,
     session_uuid: Uuid,
@@ -488,6 +493,14 @@ async fn run_turn(
                     StreamEvent::MessageStart(start) => {
                         if let Some(model) = &start.message.model {
                             let _ = events.send(ClaudeEvent::Model(model.clone()));
+                        }
+                    }
+                    StreamEvent::ContentBlockStart(start) => {
+                        // A tool call's block starts where it happens in
+                        // the turn, so it lands between the thinking and
+                        // text around it.
+                        if let ContentBlock::ToolUse(tool) = &start.content_block {
+                            let _ = events.send(ClaudeEvent::Tool(tool.name.clone()));
                         }
                     }
                     StreamEvent::ContentBlockDelta(delta) => match &delta.delta {
@@ -675,7 +688,10 @@ mod tests {
                         break;
                     }
                     ClaudeEvent::Failed(err) => panic!("session failed: {err}"),
-                    ClaudeEvent::TurnStart | ClaudeEvent::Thinking(_) | ClaudeEvent::Model(_) => {}
+                    ClaudeEvent::TurnStart
+                    | ClaudeEvent::Thinking(_)
+                    | ClaudeEvent::Tool(_)
+                    | ClaudeEvent::Model(_) => {}
                     ClaudeEvent::Approval(request) => {
                         session.answer(&request.id, allow);
                         approvals.push(request);
