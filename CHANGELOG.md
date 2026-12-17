@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/zikasak/multicoder/compare/v0.7.0...v0.8.0) (2026-12-17)
+
+
+### Features
+
+* **workspace:** stream thinking, replies and tool calls as ordered blocks ([#38](https://github.com/zikasak/multicoder/issues/38)) ([bbfa9a6](https://github.com/zikasak/multicoder/commit/bbfa9a64f3b4c6f098c4ea4c3c2eace0de9e1db3))
+
 ## [0.7.0](https://github.com/zikasak/multicoder/compare/v0.6.0...v0.7.0) (2026-12-16)
 
 
