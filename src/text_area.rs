@@ -21,6 +21,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::mentions;
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::workspace::Workspace;
 
@@ -64,6 +65,7 @@ actions!(
         ModalSelect,
         ModalUp,
         ModalDown,
+        MentionEscape,
     ]
 );
 
@@ -73,9 +75,36 @@ pub struct Submitted;
 /// Emitted when the user clicks the model selector chip.
 pub struct ToggleSelector;
 
+/// Emitted when the text around the caret starts, changes or drops an
+/// `@` mention query, so the workspace can open its file picker.
+pub struct MentionTrigger {
+    /// The active query, or `None` when the text no longer forms one.
+    pub trigger: Option<mentions::Trigger>,
+}
+
+/// Which navigation key the user pressed while the mention picker is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MentionKey {
+    Up,
+    Down,
+    Select,
+    Dismiss,
+}
+
+/// Emitted when a navigation key is pressed while the mention picker is
+/// open. The prompt keeps focus and types the query, so the workspace —
+/// not a focused picker — drives the list from these.
+pub struct MentionKeyEvent {
+    pub key: MentionKey,
+}
+
 impl EventEmitter<Submitted> for TextArea {}
 
 impl EventEmitter<ToggleSelector> for TextArea {}
+
+impl EventEmitter<MentionTrigger> for TextArea {}
+
+impl EventEmitter<MentionKeyEvent> for TextArea {}
 
 /// How much thinking a model spends on a turn, as offered in the picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +161,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Newline, ctx),
         KeyBinding::new("shift-enter", Newline, ctx),
         KeyBinding::new("cmd-enter", Submit, ctx),
+        // Escape closes the mention picker while it is open; with no
+        // picker open it is a no-op, as it always was.
+        KeyBinding::new("escape", MentionEscape, ctx),
     ]);
     let modal = Some(MODEL_MODAL_KEY_CONTEXT);
     cx.bind_keys([
@@ -224,6 +256,15 @@ pub struct TextArea {
     /// Whether clicking the chip opens the model picker. False once the
     /// conversation has started; the model is then fixed.
     selector_expandable: bool,
+    /// The mention query the last content change formed, so only a
+    /// change in it is emitted.
+    last_trigger: Option<mentions::Trigger>,
+    /// Swallows the next trigger change, so landing a mentioned file's
+    /// path does not immediately reopen the picker.
+    silence_trigger: bool,
+    /// Whether the mention picker is open. While it is, the navigation
+    /// keys drive the picker instead of the cursor and newline.
+    mention_open: bool,
 }
 
 /// One painted row of text. A logical line becomes several rows when wrapped.
@@ -367,6 +408,9 @@ impl TextArea {
             selector_model: "".into(),
             selector_thinking: ThinkingEffort::Off,
             selector_expandable: true,
+            last_trigger: None,
+            silence_trigger: false,
+            mention_open: false,
         }
     }
 
@@ -389,10 +433,22 @@ impl TextArea {
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mention_open {
+            cx.emit(MentionKeyEvent {
+                key: MentionKey::Up,
+            });
+            return;
+        }
         self.move_vertically(-1, false, window, cx);
     }
 
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mention_open {
+            cx.emit(MentionKeyEvent {
+                key: MentionKey::Down,
+            });
+            return;
+        }
         self.move_vertically(1, false, window, cx);
     }
 
@@ -455,7 +511,21 @@ impl TextArea {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mention_open {
+            cx.emit(MentionKeyEvent {
+                key: MentionKey::Select,
+            });
+            return;
+        }
         self.replace_text_in_range(None, "\n", window, cx);
+    }
+
+    fn mention_escape(&mut self, _: &MentionEscape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.mention_open {
+            cx.emit(MentionKeyEvent {
+                key: MentionKey::Dismiss,
+            });
+        }
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -548,7 +618,8 @@ impl TextArea {
         self.goal_x = None;
         self.autoscroll = true;
         window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify()
+        cx.notify();
+        self.refresh_mention_trigger(cx);
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -565,7 +636,8 @@ impl TextArea {
         self.goal_x = None;
         self.autoscroll = true;
         window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify()
+        cx.notify();
+        self.refresh_mention_trigger(cx);
     }
 
     /// Moves (or extends the selection) one visual row up or down, keeping
@@ -641,6 +713,35 @@ impl TextArea {
         self.autoscroll = true;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
+        if self.silence_trigger {
+            self.silence_trigger = false;
+            return;
+        }
+        let trigger = mentions::trigger_at(&self.content, self.selected_range.end);
+        if trigger != self.last_trigger {
+            self.last_trigger = trigger.clone();
+            cx.emit(MentionTrigger { trigger });
+        }
+    }
+
+    /// Closes the picker when a caret-only move takes the caret out of the
+    /// `@` token it opened for: the span enter would replace is stale, so
+    /// acting on it would edit the wrong place. Text edits recompute the
+    /// trigger in `content_changed`; this guards moves and clicks only, and
+    /// leaves the span untouched while the caret stays inside the token.
+    fn refresh_mention_trigger(&mut self, cx: &mut Context<Self>) {
+        if !self.mention_open {
+            return;
+        }
+        let caret = self.cursor_offset();
+        let left = self
+            .last_trigger
+            .as_ref()
+            .is_some_and(|trigger| caret < trigger.at || caret > trigger.end);
+        if left {
+            self.last_trigger = None;
+            cx.emit(MentionTrigger { trigger: None });
+        }
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -904,6 +1005,41 @@ impl TextArea {
         text
     }
 
+    /// Replaces `range` (utf-8 offsets) with `text`, leaving the caret
+    /// after the inserted text. The mention picker uses it to land a
+    /// file's path over the query it replaces.
+    pub fn replace_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.content.replace_range(range.clone(), text);
+        self.selected_range = range.start + text.len()..range.start + text.len();
+        self.selection_reversed = false;
+        self.marked_range.take();
+        self.content_changed(window, cx);
+    }
+
+    /// Swallows the next mention trigger change, so replacing a query
+    /// with a mentioned file's path does not immediately reopen the
+    /// picker over the path itself.
+    pub fn silence_mention_trigger(&mut self) {
+        self.silence_trigger = true;
+    }
+
+    /// Marks the mention picker as open or closed. While it is open, the
+    /// navigation keys — up, down, enter and escape — drive the picker
+    /// instead of the cursor and newline, while typing keeps editing the
+    /// prompt.
+    pub fn set_mention_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.mention_open != open {
+            self.mention_open = open;
+            cx.notify();
+        }
+    }
+
     /// The chip naming the conversation's provider, model and thinking
     /// effort. Clicking it emits [`ToggleSelector`] while the conversation
     /// has not started.
@@ -1013,6 +1149,7 @@ impl Render for TextArea {
             .on_action(cx.listener(Self::doc_start))
             .on_action(cx.listener(Self::doc_end))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::mention_escape))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
