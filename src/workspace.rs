@@ -607,6 +607,11 @@ fn worktree_branch(prefix: &str) -> String {
 /// cap a single name at 255 bytes.
 const MAX_REF_COMPONENT_BYTES: usize = 255;
 
+/// The budget for the whole prefix: a filesystem's path limit bounds the
+/// ref's full path, so a prefix of many components is kept only as far
+/// as it fits, never cutting a component in half.
+const MAX_PREFIX_BYTES: usize = 255;
+
 /// Repairs one ref component: git rejects a component that begins with
 /// a dot or ends in `.lock`, so the offending part goes.
 fn repair_ref_component(component: &str) -> &str {
@@ -622,11 +627,12 @@ fn repair_ref_component(component: &str) -> &str {
 /// forbidden characters — whitespace, control characters and `~^:?*[\` —
 /// become dashes, `..` and `//` collapse, `@{` loses its brace,
 /// components over the filesystem's 255-byte name limit are cut back,
-/// and components git rejects on their own — one beginning with a dot
-/// or ending in `.lock` — lose the offending part, dropping any
-/// component left empty. The name also loses any leading dash, which
-/// git's CLI reads as a switch; a prefix left with nothing usable falls
-/// back to the default.
+/// components git rejects on their own — one beginning with a dot or
+/// ending in `.lock` — lose the offending part, dropping any component
+/// left empty, and a prefix of many components keeps only what fits its
+/// total budget. The name also loses any leading dash, which git's CLI
+/// reads as a switch; a prefix left with nothing usable falls back to
+/// the default.
 fn git_safe_branch_prefix(prefix: &str) -> String {
     let mut out = String::with_capacity(prefix.len());
     for c in prefix.trim().chars() {
@@ -656,9 +662,19 @@ fn git_safe_branch_prefix(prefix: &str) -> String {
         })
         .filter(|component| !component.is_empty())
         .collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0;
+    for component in repaired {
+        let cost = component.len() + usize::from(!kept.is_empty());
+        if used + cost > MAX_PREFIX_BYTES {
+            break;
+        }
+        used += cost;
+        kept.push(component);
+    }
     // The trim also covers the slash or dot a stripped leading dash can
     // expose, as in `/-/foo`.
-    let joined = repaired.join("/");
+    let joined = kept.join("/");
     let out = joined.trim_start_matches(['-', '/', '.']);
     if out.is_empty() {
         return DEFAULT_BRANCH_PREFIX.to_string();
@@ -3721,6 +3737,14 @@ mod tests {
         let long = worktree_branch(&"🎉".repeat(100));
         let (component, _) = long.split_once('/').unwrap();
         assert!(component.len() <= 255 && component.is_char_boundary(component.len()));
+
+        // …and a prefix of many components keeps only what fits the
+        // total budget, never cutting a component in half.
+        let long = worktree_branch(&"ab/".repeat(200));
+        let (prefix, suffix) = long.rsplit_once('/').unwrap();
+        assert_eq!(suffix.len(), BRANCH_SUFFIX_LEN);
+        assert!(prefix.len() <= MAX_PREFIX_BYTES);
+        assert!(prefix.split('/').all(|component| component == "ab"));
         // A prefix left with nothing usable falls back to the default
         // rather than naming a branch `/…`.
         assert!(worktree_branch("   ").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
