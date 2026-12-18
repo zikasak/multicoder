@@ -603,12 +603,13 @@ fn worktree_branch(prefix: &str) -> String {
     format!("{prefix}/{suffix}")
 }
 
-/// Normalizes a user-chosen prefix into what git accepts in a branch
-/// name: the characters git forbids — whitespace, control characters and
-/// `~^:?*[\` — become dashes, `..` and `//` collapse, git's other ref
-/// rules (`@{` anywhere, a name starting or ending with a dot or slash)
-/// are repaired the same way, and a prefix left with nothing usable falls
-/// back to the default.
+/// Normalizes a user-chosen prefix into a branch name git accepts:
+/// forbidden characters — whitespace, control characters and `~^:?*[\` —
+/// become dashes, `..` and `//` collapse, `@{` loses its brace, and
+/// components git rejects on their own — a leading dash (which its CLI
+/// reads as a switch), a beginning dot, a `.lock` ending — lose the
+/// offending part, dropping any component left empty. A prefix left with
+/// nothing usable falls back to the default.
 fn git_safe_branch_prefix(prefix: &str) -> String {
     let mut out = String::with_capacity(prefix.len());
     for c in prefix.trim().chars() {
@@ -623,7 +624,25 @@ fn git_safe_branch_prefix(prefix: &str) -> String {
         out.push(c);
     }
     let out = out.replace("@{", "@-");
-    let out = out.trim_matches(|c| c == '.' || c == '/');
+    let repaired: Vec<&str> = out
+        .split('/')
+        .enumerate()
+        .map(|(ix, component)| {
+            let component = if ix == 0 {
+                component.trim_start_matches('-')
+            } else {
+                component
+            };
+            let component = component.strip_prefix('.').unwrap_or(component);
+            let mut component = component;
+            while let Some(stripped) = component.strip_suffix(".lock") {
+                component = stripped;
+            }
+            component
+        })
+        .filter(|component| !component.is_empty())
+        .collect();
+    let out = repaired.join("/");
     if out.is_empty() {
         return DEFAULT_BRANCH_PREFIX.to_string();
     }
@@ -3662,10 +3681,17 @@ mod tests {
         // Characters git forbids in a ref name become dashes…
         assert!(worktree_branch("my agent").starts_with("my-agent/"));
         assert!(worktree_branch("a:b").starts_with("a-b/"));
-        // …consecutive dots and slashes collapse, and a leading or
-        // trailing dot or slash is trimmed.
+        // …consecutive dots and slashes collapse, and a component git
+        // rejects on its own — one beginning with a dot or ending in
+        // `.lock` — loses the offending part.
         assert!(worktree_branch("a..b").starts_with("a.b/"));
         assert!(worktree_branch(".foo/").starts_with("foo/"));
+        assert!(worktree_branch("foo/.hidden").starts_with("foo/hidden/"));
+        assert!(worktree_branch("foo.lock").starts_with("foo/"));
+        // …and a branch name git is asked for from the CLI cannot begin
+        // with a dash: its option parser reads one as a switch.
+        assert!(worktree_branch("-foo").starts_with("foo/"));
+        assert!(worktree_branch("-").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
         // A prefix left with nothing usable falls back to the default
         // rather than naming a branch `/…`.
         assert!(worktree_branch("   ").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
