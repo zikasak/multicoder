@@ -4,6 +4,7 @@ mod markdown;
 mod permissions;
 mod pi;
 mod scrollbar;
+mod selectable;
 mod settings;
 mod shell_env;
 mod store;
@@ -13,8 +14,8 @@ mod workspace;
 mod worktree;
 
 use gpui::{
-    App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px,
-    size,
+    App, Bounds, KeyBinding, KeystrokeEvent, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -61,6 +62,16 @@ fn main() {
                 if let Some(prompt) = workspace.read(cx).prompt_focus_handle(cx) {
                     window.focus(&prompt, cx);
                 }
+                // cmd-c copies the conversation's text selection. The
+                // interceptor runs before the key bindings, so a selection
+                // in the prompt still wins over the conversation's.
+                let copy_entity = workspace.clone();
+                cx.intercept_keystrokes(move |event: &KeystrokeEvent, _, cx| {
+                    copy_entity.update(cx, |workspace, cx| {
+                        workspace.handle_copy_keystroke(event, cx)
+                    });
+                })
+                .detach();
                 // cmd-, opens the settings window, the way a macOS app's
                 // menu would.
                 let entity = workspace.clone();

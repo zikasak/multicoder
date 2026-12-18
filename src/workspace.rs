@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use claude_codes::{ClaudeModel, EffortLevel};
 use gpui::{
-    AnyElement, App, Bounds, Context, DefiniteLength, Entity, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, PathPromptOptions, Pixels, Point, PromptLevel, ScrollHandle, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, anchored, deferred, div, point,
-    prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, ClipboardItem, Context, DefiniteLength, Entity, FocusHandle,
+    Focusable, KeystrokeEvent, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point,
+    PromptLevel, ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    anchored, deferred, div, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -20,6 +20,7 @@ use crate::markdown;
 use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
+use crate::selectable::{TextRenderContext, TextSelectionStore, resolve_selection};
 use crate::settings::{Defaults, SettingsView};
 use crate::store::{Store, StoredAgent, StoredMessageKind, StoredRole, StoredWorktree};
 use crate::text_area::{
@@ -614,6 +615,8 @@ enum MenuTarget {
     Project(PathBuf),
     /// A conversation, known by its prompt entity.
     Conversation(Entity<TextArea>),
+    /// The conversation's selected text; the menu offers Copy.
+    Text,
 }
 
 struct ContextMenu {
@@ -688,6 +691,12 @@ pub struct Workspace {
     search: Entity<SearchField>,
     /// The sidebar's right-click menu, while open.
     context_menu: Option<ContextMenu>,
+    /// The conversation's text selection, shared with the selectable text
+    /// blocks the conversation renders.
+    text_store: TextSelectionStore,
+    /// The last render's selectable blocks, by document-order ordinal —
+    /// what a selection's endpoints resolve against when copying.
+    text_registry: Vec<SharedString>,
 }
 
 impl Workspace {
@@ -719,6 +728,8 @@ impl Workspace {
             modal_scrollbar: ScrollbarState::default(),
             search: cx.new(SearchField::new),
             context_menu: None,
+            text_store: Default::default(),
+            text_registry: Vec::new(),
         };
         if let Some(conversation) = workspace.selected_conversation() {
             conversation.scroll_handle.scroll_to_bottom();
@@ -1120,6 +1131,8 @@ impl Workspace {
             // it and the worktree source dropdown with it.
             self.modal_open = false;
             self.worktree_menu = WorktreeMenu::Closed;
+            // A selection belongs to the conversation it was made in.
+            self.text_store.clear();
             cx.notify();
         }
         if let Some(focus) = self.prompt_focus_handle(cx) {
@@ -2196,6 +2209,53 @@ impl Workspace {
         }
     }
 
+    /// Copies the conversation's text selection — the context menu's Copy
+    /// item and cmd-c both land here.
+    fn copy_text_selection(&mut self, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// The selected text, resolved against the registry the last render
+    /// built.
+    fn selected_text(&self) -> Option<String> {
+        let selection = self.text_store.selection()?;
+        resolve_selection(&selection, &self.text_registry)
+    }
+
+    /// The copy chord — cmd-c on macOS, ctrl-c on Linux and Windows — copies
+    /// the conversation's text selection. Registered as a global keystroke
+    /// interceptor, so it runs before the key bindings: a selection in the
+    /// prompt always wins, and anything else — a modal, no selection — falls
+    /// through to the normal dispatch.
+    pub fn handle_copy_keystroke(&mut self, event: &KeystrokeEvent, cx: &mut Context<Self>) {
+        let modifiers = &event.keystroke.modifiers;
+        // The chord is the platform's secondary modifier — cmd on macOS,
+        // control elsewhere — and nothing else, so ctrl-cmd-c and friends
+        // fall through untouched.
+        if event.keystroke.key != "c"
+            || !modifiers.secondary(cx)
+            || modifiers.number_of_modifiers() != 1
+        {
+            return;
+        }
+        if self.modal_open || !self.text_store.has_selection() {
+            return;
+        }
+        if let Some(conversation) = self.selected_conversation()
+            && conversation.prompt.read(cx).has_selection()
+        {
+            return;
+        }
+        let Some(text) = self.selected_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.stop_propagation();
+    }
+
     fn find_conversation(&self, prompt: &Entity<TextArea>) -> Option<Selection> {
         self.projects.iter().enumerate().find_map(|(project, p)| {
             let conversation = p.conversations.iter().position(|c| &c.prompt == prompt)?;
@@ -2214,6 +2274,7 @@ impl Workspace {
         };
         cx.notify();
         let (message, detail) = match &menu.target {
+            MenuTarget::Text => return,
             MenuTarget::Conversation(prompt) => {
                 let Some(selection) = self.find_conversation(prompt) else {
                     return;
@@ -2280,6 +2341,7 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| match target {
                 MenuTarget::Conversation(prompt) => this.delete_conversation(&prompt, window, cx),
                 MenuTarget::Project(path) => this.delete_project(&path, window, cx),
+                MenuTarget::Text => {}
             })
             .ok();
         })
@@ -2291,6 +2353,7 @@ impl Workspace {
     fn reselect(&mut self, next: Option<Selection>, window: &mut Window, cx: &mut Context<Self>) {
         self.modal_open = false;
         self.selected = None;
+        self.text_store.clear();
         match next {
             Some(next) => self.select(next, window, cx),
             None => cx.notify(),
@@ -2395,17 +2458,31 @@ impl Workspace {
 
     fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
-        let item = div()
-            .id("context-delete")
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_sm()
-            .text_color(rgb(0xf38ba8))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(0x45475a)))
-            .child("Delete")
-            .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)));
+        let item: AnyElement = match &menu.target {
+            MenuTarget::Text => div()
+                .id("context-copy")
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x45475a)))
+                .child("Copy")
+                .on_click(cx.listener(|this, _, _, cx| this.copy_text_selection(cx)))
+                .into_any_element(),
+            MenuTarget::Project(_) | MenuTarget::Conversation(_) => div()
+                .id("context-delete")
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_sm()
+                .text_color(rgb(0xf38ba8))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x45475a)))
+                .child("Delete")
+                .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)))
+                .into_any_element(),
+        };
         Some(
             deferred(
                 anchored().position(menu.position).snap_to_window().child(
@@ -2418,6 +2495,13 @@ impl Workspace {
                         .border_color(rgb(0x45475a))
                         .bg(rgb(0x313244))
                         .shadow_lg()
+                        // Keep a press on the menu's items from reaching
+                        // whatever is underneath — a press on the
+                        // conversation would dismiss the very selection
+                        // the Copy item acts on.
+                        .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx: &mut App| {
+                            cx.stop_propagation()
+                        })
                         .on_mouse_down_out(
                             cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
                         )
@@ -2778,7 +2862,7 @@ impl Workspace {
         )
     }
 
-    fn render_message(message: &Message) -> AnyElement {
+    fn render_message(message: &Message, ctx: &mut TextRenderContext) -> AnyElement {
         match message.role {
             Role::User => div()
                 .flex()
@@ -2790,20 +2874,20 @@ impl Workspace {
                         .py_2p5()
                         .rounded_lg()
                         .bg(rgb(0x313244))
-                        .child(message.text.clone()),
+                        .child(ctx.text(message.text.clone(), vec![], vec![], vec![])),
                 )
                 .into_any_element(),
-            Role::Assistant => Self::render_block(message),
+            Role::Assistant => Self::render_block(message, ctx),
         }
     }
 
     /// Renders one assistant block — reasoning, reply text or a tool call
     /// — shared by the finished history and the turn still streaming.
-    fn render_block(message: &Message) -> AnyElement {
+    fn render_block(message: &Message, ctx: &mut TextRenderContext) -> AnyElement {
         match message.kind {
-            BlockKind::Thinking => Self::render_thinking(&message.text),
+            BlockKind::Thinking => Self::render_thinking(&message.text, ctx),
             BlockKind::Tool => Self::render_tool(&message.text),
-            BlockKind::Text => Self::render_assistant_text(&message.text),
+            BlockKind::Text => Self::render_assistant_text(&message.text, ctx),
         }
     }
 
@@ -2811,13 +2895,13 @@ impl Workspace {
     /// inline styles, shared by finished messages and the turn still
     /// streaming. Parsing is forgiving of half-written syntax, so a streaming
     /// buffer renders as it grows.
-    fn render_assistant_text(text: &str) -> AnyElement {
-        markdown::render_markdown(text)
+    fn render_assistant_text(text: &str, ctx: &mut TextRenderContext) -> AnyElement {
+        markdown::render_markdown(text, ctx)
     }
 
     /// The agent's reasoning that led to a reply: muted and set apart from
     /// the text it preceded, the way a scratch note sits beside an answer.
-    fn render_thinking(text: &str) -> AnyElement {
+    fn render_thinking(text: &str, ctx: &mut TextRenderContext) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -2832,7 +2916,7 @@ impl Workspace {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child("Thinking"),
             )
-            .child(div().italic().child(text.to_string()))
+            .child(div().italic().child(ctx.text(text, vec![], vec![], vec![])))
             .into_any_element()
     }
 
@@ -2849,7 +2933,10 @@ impl Workspace {
     /// The turn still streaming, rendered below the finished messages:
     /// its blocks in the order the agent produced them, or a working
     /// indicator while none has arrived.
-    fn render_streaming(conversation: &Conversation) -> Option<AnyElement> {
+    fn render_streaming(
+        conversation: &Conversation,
+        ctx: &mut TextRenderContext,
+    ) -> Option<AnyElement> {
         let blocks = conversation.blocks.as_ref()?;
         Some(if blocks.is_empty() {
             div()
@@ -2862,18 +2949,22 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .children(blocks.iter().map(Self::render_stream_block))
+                .children(
+                    blocks
+                        .iter()
+                        .map(|block| Self::render_stream_block(block, ctx)),
+                )
                 .into_any_element()
         })
     }
 
     /// Renders one block of the turn still streaming, by its kind the
     /// way [`Self::render_block`] renders the finished history's.
-    fn render_stream_block(block: &StreamBlock) -> AnyElement {
+    fn render_stream_block(block: &StreamBlock, ctx: &mut TextRenderContext) -> AnyElement {
         match block.kind {
-            BlockKind::Thinking => Self::render_thinking(&block.text),
+            BlockKind::Thinking => Self::render_thinking(&block.text, ctx),
             BlockKind::Tool => Self::render_tool(&block.text),
-            BlockKind::Text => Self::render_assistant_text(&block.text),
+            BlockKind::Text => Self::render_assistant_text(&block.text, ctx),
         }
     }
 
@@ -3363,7 +3454,11 @@ impl Workspace {
         ]
     }
 
-    fn render_conversation(conversation: &Conversation) -> impl IntoElement {
+    fn render_conversation(
+        conversation: &Conversation,
+        ctx: &mut TextRenderContext,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .relative()
             .flex()
@@ -3380,6 +3475,23 @@ impl Workspace {
                     .px_8()
                     .pt_8()
                     .pb_4()
+                    // A press that reaches the conversation itself — a text
+                    // block stops propagation of its own — dismisses the
+                    // selection, and a right-click over a selection offers
+                    // to copy it.
+                    .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        match event.button {
+                            MouseButton::Left => {
+                                if this.text_store.clear() {
+                                    cx.notify();
+                                }
+                            }
+                            MouseButton::Right if this.text_store.has_selection() => {
+                                this.open_context_menu(MenuTarget::Text, event.position, cx);
+                            }
+                            _ => {}
+                        }
+                    }))
                     .child(
                         div()
                             .mx_auto()
@@ -3390,12 +3502,18 @@ impl Workspace {
                             .gap_6()
                             .text_size(px(15.))
                             .line_height(px(22.))
+                            // Collected in order: the streaming turn's
+                            // blocks claim their ordinals after the
+                            // finished messages', matching where they
+                            // render.
                             .children(
                                 conversation
                                     .messages
                                     .iter()
-                                    .map(Self::render_message)
-                                    .chain(Self::render_streaming(conversation)),
+                                    .map(|message| Self::render_message(message, ctx))
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .chain(Self::render_streaming(conversation, ctx)),
                             ),
                     ),
             )
@@ -3416,6 +3534,10 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The conversation's selectable blocks claim their document-order
+        // ordinals and register their text as the render walks it; the
+        // registry is what a selection resolves against when copying.
+        let mut text_ctx = TextRenderContext::new(self.text_store.clone());
         let main = div().flex().flex_col().flex_1().min_w_0().h_full();
         let main = match self.selected.and_then(|selection| {
             let project = self.projects.get(selection.project)?;
@@ -3452,19 +3574,21 @@ impl Render for Workspace {
                 } else {
                     // With history: the conversation scrolls, the prompt stays pinned below.
                     let approval = Self::render_approval(selection, conversation, cx);
-                    main.child(Self::render_conversation(conversation)).child(
-                        div().flex_none().px_8().pb_8().pt_2().child(
-                            div()
-                                .mx_auto()
-                                .w_full()
-                                .max_w(px(CONTENT_MAX_WIDTH))
-                                .children(approval)
-                                .child(prompt),
-                        ),
-                    )
+                    main.child(Self::render_conversation(conversation, &mut text_ctx, cx))
+                        .child(
+                            div().flex_none().px_8().pb_8().pt_2().child(
+                                div()
+                                    .mx_auto()
+                                    .w_full()
+                                    .max_w(px(CONTENT_MAX_WIDTH))
+                                    .children(approval)
+                                    .child(prompt),
+                            ),
+                        )
                 }
             }
         };
+        self.text_registry = text_ctx.registry;
 
         let mut root = div()
             .flex()
