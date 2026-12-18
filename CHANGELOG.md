@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/zikasak/multicoder/compare/v0.10.0...v0.11.0) (2026-12-18)
+
+
+### Features
+
+* **workspace:** allow selecting and copying conversation text ([#44](https://github.com/zikasak/multicoder/issues/44)) ([a467bc6](https://github.com/zikasak/multicoder/commit/a467bc66c4178583fde7cb1f1e380139bb3f4e00))
+
 ## [0.10.0](https://github.com/zikasak/multicoder/compare/v0.9.0...v0.10.0) (2026-12-17)
 
 
