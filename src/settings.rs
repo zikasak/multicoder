@@ -8,10 +8,14 @@ use gpui::{Context, Entity, Render, SharedString, Window, div, prelude::*, px, r
 
 use crate::permissions::Permissions;
 use crate::store::StoredDefaults;
-use crate::text_area::ThinkingEffort;
+use crate::text_area::{SearchField, ThinkingEffort};
 use crate::workspace::{
     AgentModel, PiModelsState, Workspace, agent_model_from_stored, stored_agent,
 };
+
+/// The prefix new worktree branches are named under — `<prefix>/<16 random
+/// characters>` — when the setting is unset or blank.
+pub(crate) const DEFAULT_BRANCH_PREFIX: &str = "multiCoder";
 
 /// The settings new conversations start with, edited in the settings
 /// window. A conversation copies them when it is created and keeps its own
@@ -25,6 +29,8 @@ pub(crate) struct Defaults {
     /// Whether a new conversation runs in a worktree instead of the
     /// project folder.
     pub worktree: bool,
+    /// The prefix new worktree branches are named under.
+    pub branch_prefix: String,
 }
 
 impl Default for Defaults {
@@ -37,6 +43,7 @@ impl Default for Defaults {
             },
             permissions: Permissions::default(),
             worktree: false,
+            branch_prefix: DEFAULT_BRANCH_PREFIX.to_string(),
         }
     }
 }
@@ -48,6 +55,7 @@ impl Defaults {
             agent: stored_agent(&self.agent),
             permissions: self.permissions,
             worktree: self.worktree,
+            branch_prefix: self.branch_prefix.clone(),
         }
     }
 
@@ -57,6 +65,7 @@ impl Defaults {
             agent: agent_model_from_stored(stored.agent.clone()),
             permissions: stored.permissions,
             worktree: stored.worktree,
+            branch_prefix: stored.branch_prefix.clone(),
         }
     }
 }
@@ -80,6 +89,9 @@ enum ModelRow {
 /// [`Defaults`] directly, which re-renders this view through its observer.
 pub(crate) struct SettingsView {
     workspace: Entity<Workspace>,
+    /// The branch prefix input; its edits write to the defaults as they
+    /// are typed.
+    prefix: Entity<SearchField>,
 }
 
 impl SettingsView {
@@ -95,7 +107,24 @@ impl SettingsView {
         workspace.update(cx, |workspace, cx| {
             workspace.ensure_pi_models_loaded(window, cx)
         });
-        Self { workspace }
+        // The prefix input starts from the stored default, and every
+        // keystroke applies at once, the way the rest of the window does.
+        let prefix = cx.new(|cx| SearchField::new(cx));
+        let branch_prefix = workspace.read(cx).defaults.branch_prefix.clone();
+        prefix.update(cx, |field, cx| field.set_value(branch_prefix, cx));
+        cx.observe(&prefix, |this, _, cx| {
+            let value = this.prefix.read(cx).value().to_string();
+            this.workspace.update(cx, |workspace, cx| {
+                // Only a real edit reaches the store; the field also
+                // notifies on caret moves.
+                if workspace.defaults.branch_prefix != value {
+                    workspace
+                        .change_defaults(|defaults| defaults.branch_prefix = value.clone(), cx);
+                }
+            });
+        })
+        .detach();
+        Self { workspace, prefix }
     }
 
     /// The model list's rows: Claude's aliases first, then pi's catalog
@@ -448,6 +477,28 @@ impl Render for SettingsView {
                                         });
                                     }))
                             }),
+                    ),
+            )
+            .child(section("BRANCH PREFIX"))
+            .child(
+                div()
+                    .id("branch-prefix")
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .rounded_lg()
+                    .bg(rgb(0x181825))
+                    .border_1()
+                    .border_color(rgb(0x313244))
+                    .child(self.prefix.clone())
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_0p5()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(rgb(0x6c7086))
+                            .child("New worktree branches are named <prefix>/<16 random characters>."),
                     ),
             )
     }

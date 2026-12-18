@@ -21,7 +21,7 @@ use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::selectable::{TextRenderContext, TextSelectionStore, resolve_selection};
-use crate::settings::{Defaults, SettingsView};
+use crate::settings::{DEFAULT_BRANCH_PREFIX, Defaults, SettingsView};
 use crate::store::{Store, StoredAgent, StoredMessageKind, StoredRole, StoredWorktree};
 use crate::text_area::{
     ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
@@ -29,6 +29,8 @@ use crate::text_area::{
 };
 use crate::updater::{self, ReleaseInfo, UpdateEvent, UpdateState};
 use crate::worktree::{self, Removal};
+use rand::Rng;
+use rand::distr::{Alphanumeric, SampleString};
 
 const CONTENT_MAX_WIDTH: f32 = 720.;
 const SCROLLBAR_WIDTH: f32 = 12.;
@@ -582,6 +584,28 @@ fn worktree_path(project: &Project, branch: &str) -> PathBuf {
     worktree::root().join(project.name.as_ref()).join(leaf)
 }
 
+/// The length of the random suffix in a worktree branch's name.
+const BRANCH_SUFFIX_LEN: usize = 16;
+
+/// Names a new worktree branch: the configured prefix over 16 random
+/// letters and digits, so branches never collide and carry no meaning of
+/// their own. A blank prefix falls back to the default, and whitespace —
+/// which git rejects in a branch name — becomes a dash.
+fn worktree_branch(prefix: &str) -> String {
+    let prefix = prefix.trim();
+    let prefix = if prefix.is_empty() {
+        DEFAULT_BRANCH_PREFIX
+    } else {
+        prefix
+    };
+    let prefix: String = prefix
+        .chars()
+        .map(|c| if c.is_whitespace() { '-' } else { c })
+        .collect();
+    let suffix = Alphanumeric.sample_string(&mut rand::thread_rng(), BRANCH_SUFFIX_LEN);
+    format!("{prefix}/{suffix}")
+}
+
 /// Abbreviates the home directory to `~` for display.
 fn display_path(path: &Path) -> SharedString {
     match path.strip_prefix(home_dir()) {
@@ -667,8 +691,6 @@ pub struct Workspace {
     pub(crate) defaults: Defaults,
     projects: Vec<Project>,
     selected: Option<Selection>,
-    /// Numbers worktree branches; seeded from the highest stored number.
-    worktree_count: usize,
     /// The worktree source dropdown of the selected conversation, when
     /// open.
     worktree_menu: WorktreeMenu,
@@ -710,13 +732,11 @@ impl Workspace {
             project: 0,
             conversation: 0,
         });
-        let worktree_count = Self::seed_worktree_count(&projects);
         let workspace = Self {
             store,
             defaults,
             projects,
             selected,
-            worktree_count,
             worktree_menu: WorktreeMenu::Closed,
             pi_models: PiModelsState::NotLoaded,
             update: UpdateState::Idle,
@@ -800,25 +820,6 @@ impl Workspace {
             .collect()
     }
 
-    /// Continues numbering worktree branches after the highest stored one.
-    /// A deleted conversation's number can come back after a restart.
-    fn seed_worktree_count(projects: &[Project]) -> usize {
-        let mut highest = 0;
-        for project in projects {
-            for conversation in &project.conversations {
-                let Workdir::Worktree { branch, .. } = &conversation.workdir else {
-                    continue;
-                };
-                if let Some((_, number)) = branch.rsplit_once('-')
-                    && let Ok(number) = number.parse::<usize>()
-                {
-                    highest = highest.max(number);
-                }
-            }
-        }
-        highest
-    }
-
     /// Sends the prompt's text as the next message of its conversation.
     fn send(
         &mut self,
@@ -890,8 +891,7 @@ impl Workspace {
             // starts straight in it.
             conversation.queued_prompts.push(text.to_string());
             if !conversation.worktree_creating {
-                self.worktree_count += 1;
-                let branch = format!("multicoder/conversation-{}", self.worktree_count);
+                let branch = worktree_branch(&self.defaults.branch_prefix);
                 let path = worktree_path(project, &branch);
                 conversation.worktree_creating = true;
                 let start = WorktreeStart {
@@ -3610,5 +3610,27 @@ impl Render for Workspace {
             root = root.child(menu);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_branches_are_prefixed_over_a_random_suffix() {
+        let branch = worktree_branch("my-agent");
+        let (prefix, suffix) = branch.split_once('/').unwrap();
+        assert_eq!(prefix, "my-agent");
+        assert_eq!(suffix.len(), 16);
+        assert!(suffix.chars().all(|c| c.is_ascii_alphanumeric()));
+
+        // Two branches never repeat the same suffix, and a blank prefix
+        // falls back to the default rather than naming a branch `/…`.
+        assert_ne!(worktree_branch("my-agent"), branch);
+        assert!(worktree_branch("   ").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
+
+        // Whitespace is invalid in a git branch name, so it becomes a dash.
+        assert!(worktree_branch("my agent").starts_with("my-agent/"));
     }
 }
