@@ -109,7 +109,7 @@ impl SettingsView {
         });
         // The prefix input starts from the stored default, and every
         // keystroke applies at once, the way the rest of the window does.
-        let prefix = cx.new(|cx| SearchField::new(cx));
+        let prefix = cx.new(SearchField::new);
         let branch_prefix = workspace.read(cx).defaults.branch_prefix.clone();
         prefix.update(cx, |field, cx| field.set_value(branch_prefix, cx));
         cx.observe(&prefix, |this, _, cx| {

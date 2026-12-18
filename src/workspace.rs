@@ -29,7 +29,6 @@ use crate::text_area::{
 };
 use crate::updater::{self, ReleaseInfo, UpdateEvent, UpdateState};
 use crate::worktree::{self, Removal};
-use rand::Rng;
 use rand::distr::{Alphanumeric, SampleString};
 
 const CONTENT_MAX_WIDTH: f32 = 720.;
@@ -599,17 +598,18 @@ const BRANCH_SUFFIX_LEN: usize = 16;
 /// their own.
 fn worktree_branch(prefix: &str) -> String {
     let prefix = git_safe_branch_prefix(prefix);
-    let suffix = Alphanumeric.sample_string(&mut rand::thread_rng(), BRANCH_SUFFIX_LEN);
+    let suffix = Alphanumeric.sample_string(&mut rand::rng(), BRANCH_SUFFIX_LEN);
     format!("{prefix}/{suffix}")
 }
 
 /// Normalizes a user-chosen prefix into a branch name git accepts:
 /// forbidden characters — whitespace, control characters and `~^:?*[\` —
 /// become dashes, `..` and `//` collapse, `@{` loses its brace, and
-/// components git rejects on their own — a leading dash (which its CLI
-/// reads as a switch), a beginning dot, a `.lock` ending — lose the
-/// offending part, dropping any component left empty. A prefix left with
-/// nothing usable falls back to the default.
+/// components git rejects on their own — one beginning with a dot or
+/// ending in `.lock` — lose the offending part, dropping any component
+/// left empty. The name also loses any leading dash, which git's CLI
+/// reads as a switch; a prefix left with nothing usable falls back to
+/// the default.
 fn git_safe_branch_prefix(prefix: &str) -> String {
     let mut out = String::with_capacity(prefix.len());
     for c in prefix.trim().chars() {
@@ -626,13 +626,7 @@ fn git_safe_branch_prefix(prefix: &str) -> String {
     let out = out.replace("@{", "@-");
     let repaired: Vec<&str> = out
         .split('/')
-        .enumerate()
-        .map(|(ix, component)| {
-            let component = if ix == 0 {
-                component.trim_start_matches('-')
-            } else {
-                component
-            };
+        .map(|component| {
             let component = component.strip_prefix('.').unwrap_or(component);
             let mut component = component;
             while let Some(stripped) = component.strip_suffix(".lock") {
@@ -642,7 +636,10 @@ fn git_safe_branch_prefix(prefix: &str) -> String {
         })
         .filter(|component| !component.is_empty())
         .collect();
-    let out = repaired.join("/");
+    // The trim also covers the slash or dot a stripped leading dash can
+    // expose, as in `/-/foo`.
+    let joined = repaired.join("/");
+    let out = joined.trim_start_matches(['-', '/', '.']);
     if out.is_empty() {
         return DEFAULT_BRANCH_PREFIX.to_string();
     }
@@ -3689,8 +3686,11 @@ mod tests {
         assert!(worktree_branch("foo/.hidden").starts_with("foo/hidden/"));
         assert!(worktree_branch("foo.lock").starts_with("foo/"));
         // …and a branch name git is asked for from the CLI cannot begin
-        // with a dash: its option parser reads one as a switch.
+        // with a dash: its option parser reads one as a switch — even
+        // when an empty component came before it, as in `/-foo`.
         assert!(worktree_branch("-foo").starts_with("foo/"));
+        assert!(worktree_branch("/-foo").starts_with("foo/"));
+        assert!(worktree_branch("/-/foo").starts_with("foo/"));
         assert!(worktree_branch("-").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
         // A prefix left with nothing usable falls back to the default
         // rather than naming a branch `/…`.
