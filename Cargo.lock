@@ -3306,6 +3306,7 @@ dependencies = [
  "gpui_platform",
  "pi-codes",
  "pulldown-cmark",
+ "rand 0.9.5",
  "rusqlite",
  "semver",
  "serde_json",

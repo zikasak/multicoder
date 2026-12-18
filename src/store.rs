@@ -29,6 +29,7 @@ use claude_codes::ClaudeModel;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::permissions::Permissions;
+use crate::settings::DEFAULT_BRANCH_PREFIX;
 use crate::text_area::ThinkingEffort;
 
 /// The database file, relative to the home directory.
@@ -36,7 +37,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -134,6 +135,13 @@ CREATE TABLE defaults (
     permissions  TEXT    NOT NULL DEFAULT 'supervised',
     worktree     INTEGER NOT NULL DEFAULT 0
 );
+";
+
+/// Schema version 9: the prefix new worktree branches are named under —
+/// `<prefix>/<16 random characters>`. Rows written before it read as the
+/// built-in default.
+const SCHEMA_V9: &str = "
+ALTER TABLE defaults ADD COLUMN branch_prefix TEXT NOT NULL DEFAULT 'multiCoder';
 ";
 
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
@@ -267,6 +275,8 @@ pub struct StoredDefaults {
     /// Whether a new conversation runs in a worktree instead of the project
     /// folder.
     pub worktree: bool,
+    /// The prefix new worktree branches are named under.
+    pub branch_prefix: String,
 }
 
 impl Default for StoredDefaults {
@@ -278,6 +288,7 @@ impl Default for StoredDefaults {
             },
             permissions: Permissions::default(),
             worktree: false,
+            branch_prefix: DEFAULT_BRANCH_PREFIX.to_string(),
         }
     }
 }
@@ -704,7 +715,7 @@ impl Store {
         };
         let result = conn.query_row(
             "SELECT agent_kind, claude_model, pi_provider, pi_model, thinking, \
-             permissions, worktree FROM defaults WHERE id = 1",
+             permissions, worktree, branch_prefix FROM defaults WHERE id = 1",
             [],
             |row| {
                 let claude_model: Option<String> = row.get("claude_model")?;
@@ -728,6 +739,7 @@ impl Store {
                     agent,
                     permissions: Permissions::parse(&row.get::<_, String>("permissions")?),
                     worktree: row.get::<_, i64>("worktree")? != 0,
+                    branch_prefix: row.get("branch_prefix")?,
                 })
             },
         );
@@ -758,8 +770,8 @@ impl Store {
         let result = conn.execute(
             "INSERT INTO defaults \
              (id, agent_kind, claude_model, pi_provider, pi_model, thinking, \
-              permissions, worktree) \
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+              permissions, worktree, branch_prefix) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(id) DO UPDATE SET \
                  agent_kind = excluded.agent_kind, \
                  claude_model = excluded.claude_model, \
@@ -767,7 +779,8 @@ impl Store {
                  pi_model = excluded.pi_model, \
                  thinking = excluded.thinking, \
                  permissions = excluded.permissions, \
-                 worktree = excluded.worktree",
+                 worktree = excluded.worktree, \
+                 branch_prefix = excluded.branch_prefix",
             params![
                 defaults.agent.agent_kind(),
                 claude_model,
@@ -776,6 +789,7 @@ impl Store {
                 thinking_to_str(defaults.agent.thinking()),
                 defaults.permissions.as_str(),
                 i64::from(defaults.worktree),
+                defaults.branch_prefix.as_str(),
             ],
         );
         if let Err(err) = result {
@@ -862,6 +876,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 8 {
         conn.execute_batch(SCHEMA_V8)?;
+    }
+    if version < 9 {
+        conn.execute_batch(SCHEMA_V9)?;
     }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -1271,6 +1288,7 @@ mod tests {
             },
             permissions: Permissions::FullAccess,
             worktree: true,
+            branch_prefix: "my-agent".to_string(),
         };
         store.save_defaults(&defaults);
         // Saving twice must replace the row, not fail on the primary key.
@@ -1281,5 +1299,42 @@ mod tests {
         assert_eq!(store.load_defaults(), defaults);
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn v8_defaults_migrate_with_the_built_in_branch_prefix() {
+        // A database written before the branch prefix existed: its stored
+        // defaults must survive the migration, and the missing prefix reads
+        // as the built-in one rather than failing the load.
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-store-migrate-v9-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for schema in [
+                SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7,
+                SCHEMA_V8,
+            ] {
+                conn.execute_batch(schema).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 8").unwrap();
+            conn.execute(
+                "INSERT INTO defaults (id, agent_kind, permissions, worktree) \
+                 VALUES (1, 'claude', 'supervised', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open_at(&path);
+        let defaults = store.load_defaults();
+        assert_eq!(defaults.permissions, Permissions::Supervised);
+        assert_eq!(defaults.branch_prefix, DEFAULT_BRANCH_PREFIX.to_string());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

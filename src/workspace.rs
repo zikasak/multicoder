@@ -21,7 +21,7 @@ use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::selectable::{TextRenderContext, TextSelectionStore, resolve_selection};
-use crate::settings::{Defaults, SettingsView};
+use crate::settings::{DEFAULT_BRANCH_PREFIX, Defaults, SettingsView};
 use crate::store::{Store, StoredAgent, StoredMessageKind, StoredRole, StoredWorktree};
 use crate::text_area::{
     ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
@@ -29,6 +29,7 @@ use crate::text_area::{
 };
 use crate::updater::{self, ReleaseInfo, UpdateEvent, UpdateState};
 use crate::worktree::{self, Removal};
+use rand::distr::{Alphanumeric, SampleString};
 
 const CONTENT_MAX_WIDTH: f32 = 720.;
 const SCROLLBAR_WIDTH: f32 = 12.;
@@ -384,6 +385,11 @@ struct Conversation {
     /// Where the worktree will branch off; only consulted until it
     /// exists.
     worktree_source: WorktreeSource,
+    /// The prefix its worktree branch is named under, copied from the
+    /// defaults when the conversation is created, the way the worktree
+    /// choice is: a later settings change does not reach a conversation
+    /// that has not started yet.
+    branch_prefix: String,
     /// A `git worktree add` running for the first prompt.
     worktree_creating: bool,
     /// Prompts that arrived while the worktree was being created. They
@@ -454,6 +460,7 @@ impl Conversation {
             workdir: Workdir::Project,
             worktree: false,
             worktree_source: WorktreeSource::Origin,
+            branch_prefix: DEFAULT_BRANCH_PREFIX.to_string(),
             worktree_creating: false,
             queued_prompts: Vec::new(),
             messages,
@@ -478,6 +485,7 @@ impl Conversation {
             Self::new("New conversation", Vec::new(), defaults.agent.clone(), cx);
         conversation.permissions = defaults.permissions;
         conversation.worktree = defaults.worktree;
+        conversation.branch_prefix = defaults.branch_prefix.clone();
         conversation
     }
 
@@ -582,6 +590,98 @@ fn worktree_path(project: &Project, branch: &str) -> PathBuf {
     worktree::root().join(project.name.as_ref()).join(leaf)
 }
 
+/// The length of the random suffix in a worktree branch's name.
+const BRANCH_SUFFIX_LEN: usize = 16;
+
+/// Names a new worktree branch: the configured prefix over 16 random
+/// letters and digits, so branches never collide and carry no meaning of
+/// their own.
+fn worktree_branch(prefix: &str) -> String {
+    let prefix = git_safe_branch_prefix(prefix);
+    let suffix = Alphanumeric.sample_string(&mut rand::rng(), BRANCH_SUFFIX_LEN);
+    format!("{prefix}/{suffix}")
+}
+
+/// The filesystem limit one ref component must stay under: loose refs
+/// live as file names under `refs/heads/`, and the common filesystems
+/// cap a single name at 255 bytes.
+const MAX_REF_COMPONENT_BYTES: usize = 255;
+
+/// The budget for the whole prefix: a filesystem's path limit bounds the
+/// ref's full path, so a prefix of many components is kept only as far
+/// as it fits, never cutting a component in half.
+const MAX_PREFIX_BYTES: usize = 255;
+
+/// Repairs one ref component: git rejects a component that begins with
+/// a dot or ends in `.lock`, so the offending part goes.
+fn repair_ref_component(component: &str) -> &str {
+    let component = component.strip_prefix('.').unwrap_or(component);
+    let mut component = component;
+    while let Some(stripped) = component.strip_suffix(".lock") {
+        component = stripped;
+    }
+    component
+}
+
+/// Normalizes a user-chosen prefix into a branch name git accepts:
+/// forbidden characters — whitespace, control characters and `~^:?*[\` —
+/// become dashes, `..` and `//` collapse, `@{` loses its brace,
+/// components over the filesystem's 255-byte name limit are cut back,
+/// components git rejects on their own — one beginning with a dot or
+/// ending in `.lock` — lose the offending part, dropping any component
+/// left empty, and a prefix of many components keeps only what fits its
+/// total budget. The name also loses any leading dash, which git's CLI
+/// reads as a switch; a prefix left with nothing usable falls back to
+/// the default.
+fn git_safe_branch_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len());
+    for c in prefix.trim().chars() {
+        let c = if c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c) {
+            '-'
+        } else {
+            c
+        };
+        if (c == '.' || c == '/') && out.ends_with(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    let out = out.replace("@{", "@-");
+    let repaired: Vec<String> = out
+        .split('/')
+        .map(|component| {
+            // A component over the filesystem's per-name limit would
+            // make git fail to create the ref's directory; cut it back
+            // on a character boundary, then repair what the cut
+            // exposed.
+            let mut end = component.len().min(MAX_REF_COMPONENT_BYTES);
+            while !component.is_char_boundary(end) {
+                end -= 1;
+            }
+            repair_ref_component(&component[..end]).to_string()
+        })
+        .filter(|component| !component.is_empty())
+        .collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0;
+    for component in repaired {
+        let cost = component.len() + usize::from(!kept.is_empty());
+        if used + cost > MAX_PREFIX_BYTES {
+            break;
+        }
+        used += cost;
+        kept.push(component);
+    }
+    // The trim also covers the slash or dot a stripped leading dash can
+    // expose, as in `/-/foo`.
+    let joined = kept.join("/");
+    let out = joined.trim_start_matches(['-', '/', '.']);
+    if out.is_empty() {
+        return DEFAULT_BRANCH_PREFIX.to_string();
+    }
+    out.to_string()
+}
+
 /// Abbreviates the home directory to `~` for display.
 fn display_path(path: &Path) -> SharedString {
     match path.strip_prefix(home_dir()) {
@@ -667,8 +767,6 @@ pub struct Workspace {
     pub(crate) defaults: Defaults,
     projects: Vec<Project>,
     selected: Option<Selection>,
-    /// Numbers worktree branches; seeded from the highest stored number.
-    worktree_count: usize,
     /// The worktree source dropdown of the selected conversation, when
     /// open.
     worktree_menu: WorktreeMenu,
@@ -702,21 +800,19 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::open();
-        let projects = Self::load_projects(&store, cx);
         let defaults = Defaults::from_stored(&store.load_defaults());
+        let projects = Self::load_projects(&store, &defaults, cx);
         // The most recently added project opens selected, with its first
         // conversation; a store with nothing in it simply starts empty.
         let selected = (!projects.is_empty()).then_some(Selection {
             project: 0,
             conversation: 0,
         });
-        let worktree_count = Self::seed_worktree_count(&projects);
         let workspace = Self {
             store,
             defaults,
             projects,
             selected,
-            worktree_count,
             worktree_menu: WorktreeMenu::Closed,
             pi_models: PiModelsState::NotLoaded,
             update: UpdateState::Idle,
@@ -753,7 +849,7 @@ impl Workspace {
 
     /// Rebuilds projects, conversations and message history from the store.
     /// An empty or disabled store yields no projects; the user opens one.
-    fn load_projects(store: &Store, cx: &mut App) -> Vec<Project> {
+    fn load_projects(store: &Store, defaults: &Defaults, cx: &mut App) -> Vec<Project> {
         store
             .load_projects()
             .into_iter()
@@ -780,6 +876,10 @@ impl Workspace {
                         conversation.db_id = stored.id;
                         conversation.agent_session_id = stored.agent_session_id.clone();
                         conversation.permissions = stored.permissions;
+                        // A reloaded conversation kept no snapshot of the
+                        // prefix it was created under, so the current
+                        // default stands in for it.
+                        conversation.branch_prefix = defaults.branch_prefix.clone();
                         if let Some(stored_worktree) = &stored.worktree {
                             conversation = conversation
                                 .in_worktree(
@@ -798,25 +898,6 @@ impl Workspace {
                 project
             })
             .collect()
-    }
-
-    /// Continues numbering worktree branches after the highest stored one.
-    /// A deleted conversation's number can come back after a restart.
-    fn seed_worktree_count(projects: &[Project]) -> usize {
-        let mut highest = 0;
-        for project in projects {
-            for conversation in &project.conversations {
-                let Workdir::Worktree { branch, .. } = &conversation.workdir else {
-                    continue;
-                };
-                if let Some((_, number)) = branch.rsplit_once('-')
-                    && let Ok(number) = number.parse::<usize>()
-                {
-                    highest = highest.max(number);
-                }
-            }
-        }
-        highest
     }
 
     /// Sends the prompt's text as the next message of its conversation.
@@ -890,8 +971,7 @@ impl Workspace {
             // starts straight in it.
             conversation.queued_prompts.push(text.to_string());
             if !conversation.worktree_creating {
-                self.worktree_count += 1;
-                let branch = format!("multicoder/conversation-{}", self.worktree_count);
+                let branch = worktree_branch(&conversation.branch_prefix);
                 let path = worktree_path(project, &branch);
                 conversation.worktree_creating = true;
                 let start = WorktreeStart {
@@ -3610,5 +3690,64 @@ impl Render for Workspace {
             root = root.child(menu);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_branches_are_prefixed_over_a_random_suffix() {
+        let branch = worktree_branch("my-agent");
+        let (prefix, suffix) = branch.split_once('/').unwrap();
+        assert_eq!(prefix, "my-agent");
+        assert_eq!(suffix.len(), 16);
+        assert!(suffix.chars().all(|c| c.is_ascii_alphanumeric()));
+
+        // Two branches never repeat the same suffix.
+        assert_ne!(worktree_branch("my-agent"), branch);
+    }
+
+    #[test]
+    fn prefixes_are_normalized_to_valid_git_branch_names() {
+        // Characters git forbids in a ref name become dashes…
+        assert!(worktree_branch("my agent").starts_with("my-agent/"));
+        assert!(worktree_branch("a:b").starts_with("a-b/"));
+        // …consecutive dots and slashes collapse, and a component git
+        // rejects on its own — one beginning with a dot or ending in
+        // `.lock` — loses the offending part.
+        assert!(worktree_branch("a..b").starts_with("a.b/"));
+        assert!(worktree_branch(".foo/").starts_with("foo/"));
+        assert!(worktree_branch("foo/.hidden").starts_with("foo/hidden/"));
+        assert!(worktree_branch("foo.lock").starts_with("foo/"));
+        // …and a branch name git is asked for from the CLI cannot begin
+        // with a dash: its option parser reads one as a switch — even
+        // when an empty component came before it, as in `/-foo`.
+        assert!(worktree_branch("-foo").starts_with("foo/"));
+        assert!(worktree_branch("/-foo").starts_with("foo/"));
+        assert!(worktree_branch("/-/foo").starts_with("foo/"));
+        assert!(worktree_branch("-").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
+
+        // …and a component over the filesystem's 255-byte name limit is
+        // cut back to it, on a character boundary.
+        let long = worktree_branch(&"a".repeat(300));
+        let (component, _) = long.split_once('/').unwrap();
+        assert_eq!(component.len(), 255);
+        let long = worktree_branch(&"🎉".repeat(100));
+        let (component, _) = long.split_once('/').unwrap();
+        assert!(component.len() <= 255 && component.is_char_boundary(component.len()));
+
+        // …and a prefix of many components keeps only what fits the
+        // total budget, never cutting a component in half.
+        let long = worktree_branch(&"ab/".repeat(200));
+        let (prefix, suffix) = long.rsplit_once('/').unwrap();
+        assert_eq!(suffix.len(), BRANCH_SUFFIX_LEN);
+        assert!(prefix.len() <= MAX_PREFIX_BYTES);
+        assert!(prefix.split('/').all(|component| component == "ab"));
+        // A prefix left with nothing usable falls back to the default
+        // rather than naming a branch `/…`.
+        assert!(worktree_branch("   ").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
+        assert!(worktree_branch("...").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
     }
 }

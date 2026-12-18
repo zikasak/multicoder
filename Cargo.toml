@@ -16,6 +16,8 @@ claude-codes = { version = "2", default-features = false, features = ["types", "
 pi-codes = { version = "1", default-features = false, features = ["types", "async-client"] }
 tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+# Random suffix in generated worktree branch names (src/workspace.rs).
+rand = "0.9"
 # SQLite persistence for projects, conversations and messages (src/store.rs).
 rusqlite = "0.43"
 # Parses pi's `get_available_models` RPC payload for the model picker.
