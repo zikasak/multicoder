@@ -17,17 +17,20 @@
 //! with per-range styles, the way a browser renders a `<p>`. Combining two
 //! inline styles (bold *and* italic) keeps only the innermost one; markdown
 //! output rarely nests them, and the trade keeps the run model flat.
-//! Paragraphs that contain links render inside [`InteractiveText`], which
-//! hit-tests clicks against the link ranges and opens them in the browser.
+//! Every text block renders as a [`crate::selectable::SelectableText`], so
+//! the conversation's text can be dragged over and copied; paragraphs that
+//! contain links also hit-test clicks against the link ranges and open them
+//! in the browser.
 
 use std::ops::Range;
 
 use gpui::{
     AnyElement, ElementId, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
-    InteractiveText, IntoElement as _, ParentElement, SharedString,
-    StatefulInteractiveElement as _, StrikethroughStyle, Styled, StyledText, UnderlineStyle, div,
-    px, rgb,
+    IntoElement as _, ParentElement, SharedString, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled, UnderlineStyle, div, px, rgb,
 };
+
+use crate::selectable::TextRenderContext;
 use pulldown_cmark::{
     CodeBlockKind, Event, HeadingLevel, Options, Parser as CmarkParser, Tag, TagEnd,
 };
@@ -50,15 +53,16 @@ const HEADING: u32 = 0xcdd6f4;
 /// Renders markdown text as a column of styled block elements.
 ///
 /// The returned element carries its own palette, so it can sit anywhere in
-/// the conversation column.
-pub fn render_markdown(text: &str) -> AnyElement {
+/// the conversation column. Every text block claims an ordinal from `ctx`,
+/// in document order, so a selection can span the blocks.
+pub fn render_markdown(text: &str, ctx: &mut TextRenderContext) -> AnyElement {
     let blocks = parse(text);
     div()
         .flex()
         .flex_col()
         .gap_3()
         .text_color(rgb(TEXT))
-        .children(blocks.iter().map(render_block))
+        .children(blocks.iter().map(|block| render_block(block, ctx)))
         .into_any_element()
 }
 
@@ -498,7 +502,7 @@ impl<'a> Markdown<'a> {
 // Renderer: document -> GPUI elements
 // ---------------------------------------------------------------------------
 
-fn render_block(block: &Block) -> AnyElement {
+fn render_block(block: &Block, ctx: &mut TextRenderContext) -> AnyElement {
     match block {
         Block::Heading { level, inline } => {
             let (size, margin) = match level {
@@ -513,10 +517,10 @@ fn render_block(block: &Block) -> AnyElement {
                 .mt(margin)
                 .text_size(size)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(inline_element(inline))
+                .child(inline_element(inline, ctx))
                 .into_any_element()
         }
-        Block::Paragraph(inline) => div().child(inline_element(inline)).into_any_element(),
+        Block::Paragraph(inline) => div().child(inline_element(inline, ctx)).into_any_element(),
         Block::Code { lang, code } => {
             let mut block = div().flex().flex_col().gap_1p5();
             if let Some(lang) = lang {
@@ -542,12 +546,12 @@ fn render_block(block: &Block) -> AnyElement {
                     .p_3()
                     .w_full()
                     .overflow_x_scroll()
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child(SharedString::from(code.clone())),
-                    ),
+                    .child(div().flex_none().whitespace_nowrap().child(ctx.text(
+                        code.clone(),
+                        vec![],
+                        vec![],
+                        vec![],
+                    ))),
             );
             block.into_any_element()
         }
@@ -559,7 +563,7 @@ fn render_block(block: &Block) -> AnyElement {
             .border_color(rgb(QUOTE_BORDER))
             .pl_3()
             .text_color(rgb(MUTED))
-            .child(render_blocks(inner))
+            .child(render_blocks(inner, ctx))
             .into_any_element(),
         Block::List {
             ordered,
@@ -596,7 +600,7 @@ fn render_block(block: &Block) -> AnyElement {
                                 .gap_2()
                                 .flex_1()
                                 .min_w_0()
-                                .child(render_blocks(blocks)),
+                                .child(render_blocks(blocks, ctx)),
                         )
                         .into_any_element()
                 })
@@ -633,7 +637,7 @@ fn render_block(block: &Block) -> AnyElement {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(HEADING));
                         }
-                        cell_div.child(inline_element(cell)).into_any_element()
+                        cell_div.child(inline_element(cell, ctx)).into_any_element()
                     }));
                     row_div.into_any_element()
                 })
@@ -649,22 +653,22 @@ fn render_block(block: &Block) -> AnyElement {
                 .into_any_element()
         }
         Block::Rule => div().h_px().bg(rgb(SURFACE)).my_1().into_any_element(),
-        Block::Group(inner) => render_blocks(inner),
+        Block::Group(inner) => render_blocks(inner, ctx),
     }
 }
 
-fn render_blocks(blocks: &[Block]) -> AnyElement {
+fn render_blocks(blocks: &[Block], ctx: &mut TextRenderContext) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .gap_3()
-        .children(blocks.iter().map(render_block))
+        .children(blocks.iter().map(|block| render_block(block, ctx)))
         .into_any_element()
 }
 
 /// One wrapping text flow with a style per markdown run. Link runs become
 /// clickable ranges that open their destination in the browser.
-fn inline_element(chunks: &[Chunk]) -> AnyElement {
+fn inline_element(chunks: &[Chunk], ctx: &mut TextRenderContext) -> AnyElement {
     if chunks.is_empty() {
         return div().into_any_element();
     }
@@ -732,23 +736,8 @@ fn inline_element(chunks: &[Chunk]) -> AnyElement {
         };
         highlights.push((range, style));
     }
-    let element_id = ElementId::from(hash_code(&text));
-    let styled = StyledText::new(text)
-        .with_highlights(highlights)
-        .with_font_family_overrides(mono);
-    if link_ranges.is_empty() {
-        return styled.into_any_element();
-    }
-    // The element id is a hash of the paragraph text: state keyed by it is
-    // stable across frames while the text is, which is what lets a click
-    // span a mousedown/mouseup refresh.
-    InteractiveText::new(element_id, styled)
-        .on_click(link_ranges, move |ix, _window, cx| {
-            if let Some(url) = link_urls.get(ix) {
-                cx.open_url(url);
-            }
-        })
-        .into_any_element()
+    let links: Vec<(Range<usize>, String)> = link_ranges.into_iter().zip(link_urls).collect();
+    ctx.text(text, highlights, mono, links).into_any_element()
 }
 
 /// A stable hash of a code block's text, used as its element id.
@@ -1121,6 +1110,7 @@ after
     /// document, plus adversarial fragments.
     #[test]
     fn truncated_and_adversarial_input_still_parses() {
+        let mut ctx = TextRenderContext::default();
         let rich = "\
 # Head
 
@@ -1144,7 +1134,7 @@ print(1)
         for end in 0..chars.len() {
             let prefix: String = chars[..end].iter().collect();
             assert!(!parse(&prefix).is_empty() || prefix.trim().is_empty());
-            let _ = render_markdown(&prefix);
+            let _ = render_markdown(&prefix, &mut ctx);
         }
 
         let adversarial = [
@@ -1166,7 +1156,7 @@ print(1)
             "text with <b>html</b> inside",
         ];
         for sample in adversarial {
-            let _ = render_markdown(sample);
+            let _ = render_markdown(sample, &mut ctx);
         }
     }
 }

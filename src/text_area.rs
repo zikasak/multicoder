@@ -12,12 +12,12 @@
 use std::ops::Range;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    Action, App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
-    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    GlobalElementId, Hsla, KeyBinding, KeyBindingContextPredicate, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollHandle,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions,
+    div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -123,7 +123,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, ctx),
         KeyBinding::new("shift-up", SelectUp, ctx),
         KeyBinding::new("shift-down", SelectDown, ctx),
-        KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
         KeyBinding::new("cmd-left", Home, ctx),
@@ -132,9 +131,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-down", DocEnd, ctx),
         KeyBinding::new("enter", Newline, ctx),
         KeyBinding::new("shift-enter", Newline, ctx),
-        KeyBinding::new("cmd-v", Paste, ctx),
-        KeyBinding::new("cmd-c", Copy, ctx),
-        KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("cmd-enter", Submit, ctx),
     ]);
     let modal = Some(MODEL_MODAL_KEY_CONTEXT);
@@ -155,15 +151,43 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", Right, search),
         KeyBinding::new("shift-left", SelectLeft, search),
         KeyBinding::new("shift-right", SelectRight, search),
-        KeyBinding::new("cmd-a", SelectAll, search),
         KeyBinding::new("home", Home, search),
         KeyBinding::new("end", End, search),
         KeyBinding::new("cmd-left", Home, search),
         KeyBinding::new("cmd-right", End, search),
-        KeyBinding::new("cmd-v", Paste, search),
-        KeyBinding::new("cmd-c", Copy, search),
-        KeyBinding::new("cmd-x", Cut, search),
-    ])
+    ]);
+
+    // The editing chords resolve per platform: cmd-a/x/c/v on macOS,
+    // ctrl-a/x/c/v on Linux and Windows. `KeyBinding::new` parses without an
+    // OS, so it cannot resolve the platform-independent `secondary-` prefix;
+    // `load` resolves it against the host OS.
+    fn secondary_binding(
+        keystroke: &str,
+        action: impl Action,
+        context: &str,
+        cx: &App,
+    ) -> KeyBinding {
+        KeyBinding::load(
+            keystroke,
+            Box::new(action),
+            Some(KeyBindingContextPredicate::parse(context).unwrap().into()),
+            false,
+            None,
+            cx,
+        )
+        .unwrap()
+    }
+    let bindings = [
+        secondary_binding("secondary-a", SelectAll, KEY_CONTEXT, cx),
+        secondary_binding("secondary-x", Cut, KEY_CONTEXT, cx),
+        secondary_binding("secondary-c", Copy, KEY_CONTEXT, cx),
+        secondary_binding("secondary-v", Paste, KEY_CONTEXT, cx),
+        secondary_binding("secondary-a", SelectAll, SEARCH_FIELD_KEY_CONTEXT, cx),
+        secondary_binding("secondary-x", Cut, SEARCH_FIELD_KEY_CONTEXT, cx),
+        secondary_binding("secondary-c", Copy, SEARCH_FIELD_KEY_CONTEXT, cx),
+        secondary_binding("secondary-v", Paste, SEARCH_FIELD_KEY_CONTEXT, cx),
+    ];
+    cx.bind_keys(bindings);
 }
 
 pub struct TextArea {
@@ -862,6 +886,12 @@ impl TextArea {
 
     fn can_submit(&self) -> bool {
         !self.content.trim().is_empty()
+    }
+
+    /// Whether the area holds a non-empty selection — the workspace checks
+    /// this before letting cmd-c copy a conversation's text selection.
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
     }
 
     /// Removes and returns the text, leaving the area empty.
