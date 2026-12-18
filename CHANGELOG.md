@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/zikasak/multicoder/compare/v0.11.0...v0.12.0) (2026-12-18)
+
+
+### Features
+
+* name worktree branches with a configurable prefix ([#46](https://github.com/zikasak/multicoder/issues/46)) ([1881ab2](https://github.com/zikasak/multicoder/commit/1881ab289c114f3f98407b7f43b33658d3ecd413))
+
 ## [0.11.0](https://github.com/zikasak/multicoder/compare/v0.10.0...v0.11.0) (2026-12-18)
 
 
