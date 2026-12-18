@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/zikasak/multicoder/compare/v0.12.0...v0.13.0) (2026-12-18)
+
+
+### Features
+
+* mention files in prompts with an inline file picker ([#49](https://github.com/zikasak/multicoder/issues/49)) ([acb5b42](https://github.com/zikasak/multicoder/commit/acb5b426fa4f2d4ec4202951460bb267df26fd7c))
+
 ## [0.12.0](https://github.com/zikasak/multicoder/compare/v0.11.0...v0.12.0) (2026-12-18)
 
 
