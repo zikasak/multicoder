@@ -602,14 +602,31 @@ fn worktree_branch(prefix: &str) -> String {
     format!("{prefix}/{suffix}")
 }
 
+/// The filesystem limit one ref component must stay under: loose refs
+/// live as file names under `refs/heads/`, and the common filesystems
+/// cap a single name at 255 bytes.
+const MAX_REF_COMPONENT_BYTES: usize = 255;
+
+/// Repairs one ref component: git rejects a component that begins with
+/// a dot or ends in `.lock`, so the offending part goes.
+fn repair_ref_component(component: &str) -> &str {
+    let component = component.strip_prefix('.').unwrap_or(component);
+    let mut component = component;
+    while let Some(stripped) = component.strip_suffix(".lock") {
+        component = stripped;
+    }
+    component
+}
+
 /// Normalizes a user-chosen prefix into a branch name git accepts:
 /// forbidden characters — whitespace, control characters and `~^:?*[\` —
-/// become dashes, `..` and `//` collapse, `@{` loses its brace, and
-/// components git rejects on their own — one beginning with a dot or
-/// ending in `.lock` — lose the offending part, dropping any component
-/// left empty. The name also loses any leading dash, which git's CLI
-/// reads as a switch; a prefix left with nothing usable falls back to
-/// the default.
+/// become dashes, `..` and `//` collapse, `@{` loses its brace,
+/// components over the filesystem's 255-byte name limit are cut back,
+/// and components git rejects on their own — one beginning with a dot
+/// or ending in `.lock` — lose the offending part, dropping any
+/// component left empty. The name also loses any leading dash, which
+/// git's CLI reads as a switch; a prefix left with nothing usable falls
+/// back to the default.
 fn git_safe_branch_prefix(prefix: &str) -> String {
     let mut out = String::with_capacity(prefix.len());
     for c in prefix.trim().chars() {
@@ -624,15 +641,18 @@ fn git_safe_branch_prefix(prefix: &str) -> String {
         out.push(c);
     }
     let out = out.replace("@{", "@-");
-    let repaired: Vec<&str> = out
+    let repaired: Vec<String> = out
         .split('/')
         .map(|component| {
-            let component = component.strip_prefix('.').unwrap_or(component);
-            let mut component = component;
-            while let Some(stripped) = component.strip_suffix(".lock") {
-                component = stripped;
+            // A component over the filesystem's per-name limit would
+            // make git fail to create the ref's directory; cut it back
+            // on a character boundary, then repair what the cut
+            // exposed.
+            let mut end = component.len().min(MAX_REF_COMPONENT_BYTES);
+            while !component.is_char_boundary(end) {
+                end -= 1;
             }
-            component
+            repair_ref_component(&component[..end]).to_string()
         })
         .filter(|component| !component.is_empty())
         .collect();
@@ -3692,6 +3712,15 @@ mod tests {
         assert!(worktree_branch("/-foo").starts_with("foo/"));
         assert!(worktree_branch("/-/foo").starts_with("foo/"));
         assert!(worktree_branch("-").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
+
+        // …and a component over the filesystem's 255-byte name limit is
+        // cut back to it, on a character boundary.
+        let long = worktree_branch(&"a".repeat(300));
+        let (component, _) = long.split_once('/').unwrap();
+        assert_eq!(component.len(), 255);
+        let long = worktree_branch(&"🎉".repeat(100));
+        let (component, _) = long.split_once('/').unwrap();
+        assert!(component.len() <= 255 && component.is_char_boundary(component.len()));
         // A prefix left with nothing usable falls back to the default
         // rather than naming a branch `/…`.
         assert!(worktree_branch("   ").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
