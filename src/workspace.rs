@@ -386,6 +386,11 @@ struct Conversation {
     /// Where the worktree will branch off; only consulted until it
     /// exists.
     worktree_source: WorktreeSource,
+    /// The prefix its worktree branch is named under, copied from the
+    /// defaults when the conversation is created, the way the worktree
+    /// choice is: a later settings change does not reach a conversation
+    /// that has not started yet.
+    branch_prefix: String,
     /// A `git worktree add` running for the first prompt.
     worktree_creating: bool,
     /// Prompts that arrived while the worktree was being created. They
@@ -456,6 +461,7 @@ impl Conversation {
             workdir: Workdir::Project,
             worktree: false,
             worktree_source: WorktreeSource::Origin,
+            branch_prefix: DEFAULT_BRANCH_PREFIX.to_string(),
             worktree_creating: false,
             queued_prompts: Vec::new(),
             messages,
@@ -480,6 +486,7 @@ impl Conversation {
             Self::new("New conversation", Vec::new(), defaults.agent.clone(), cx);
         conversation.permissions = defaults.permissions;
         conversation.worktree = defaults.worktree;
+        conversation.branch_prefix = defaults.branch_prefix.clone();
         conversation
     }
 
@@ -589,21 +596,38 @@ const BRANCH_SUFFIX_LEN: usize = 16;
 
 /// Names a new worktree branch: the configured prefix over 16 random
 /// letters and digits, so branches never collide and carry no meaning of
-/// their own. A blank prefix falls back to the default, and whitespace —
-/// which git rejects in a branch name — becomes a dash.
+/// their own.
 fn worktree_branch(prefix: &str) -> String {
-    let prefix = prefix.trim();
-    let prefix = if prefix.is_empty() {
-        DEFAULT_BRANCH_PREFIX
-    } else {
-        prefix
-    };
-    let prefix: String = prefix
-        .chars()
-        .map(|c| if c.is_whitespace() { '-' } else { c })
-        .collect();
+    let prefix = git_safe_branch_prefix(prefix);
     let suffix = Alphanumeric.sample_string(&mut rand::thread_rng(), BRANCH_SUFFIX_LEN);
     format!("{prefix}/{suffix}")
+}
+
+/// Normalizes a user-chosen prefix into what git accepts in a branch
+/// name: the characters git forbids — whitespace, control characters and
+/// `~^:?*[\` — become dashes, `..` and `//` collapse, git's other ref
+/// rules (`@{` anywhere, a name starting or ending with a dot or slash)
+/// are repaired the same way, and a prefix left with nothing usable falls
+/// back to the default.
+fn git_safe_branch_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len());
+    for c in prefix.trim().chars() {
+        let c = if c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c) {
+            '-'
+        } else {
+            c
+        };
+        if (c == '.' || c == '/') && out.ends_with(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    let out = out.replace("@{", "@-");
+    let out = out.trim_matches(|c| c == '.' || c == '/');
+    if out.is_empty() {
+        return DEFAULT_BRANCH_PREFIX.to_string();
+    }
+    out.to_string()
 }
 
 /// Abbreviates the home directory to `~` for display.
@@ -724,8 +748,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::open();
-        let projects = Self::load_projects(&store, cx);
         let defaults = Defaults::from_stored(&store.load_defaults());
+        let projects = Self::load_projects(&store, &defaults, cx);
         // The most recently added project opens selected, with its first
         // conversation; a store with nothing in it simply starts empty.
         let selected = (!projects.is_empty()).then_some(Selection {
@@ -773,7 +797,7 @@ impl Workspace {
 
     /// Rebuilds projects, conversations and message history from the store.
     /// An empty or disabled store yields no projects; the user opens one.
-    fn load_projects(store: &Store, cx: &mut App) -> Vec<Project> {
+    fn load_projects(store: &Store, defaults: &Defaults, cx: &mut App) -> Vec<Project> {
         store
             .load_projects()
             .into_iter()
@@ -800,6 +824,10 @@ impl Workspace {
                         conversation.db_id = stored.id;
                         conversation.agent_session_id = stored.agent_session_id.clone();
                         conversation.permissions = stored.permissions;
+                        // A reloaded conversation kept no snapshot of the
+                        // prefix it was created under, so the current
+                        // default stands in for it.
+                        conversation.branch_prefix = defaults.branch_prefix.clone();
                         if let Some(stored_worktree) = &stored.worktree {
                             conversation = conversation
                                 .in_worktree(
@@ -891,7 +919,7 @@ impl Workspace {
             // starts straight in it.
             conversation.queued_prompts.push(text.to_string());
             if !conversation.worktree_creating {
-                let branch = worktree_branch(&self.defaults.branch_prefix);
+                let branch = worktree_branch(&conversation.branch_prefix);
                 let path = worktree_path(project, &branch);
                 conversation.worktree_creating = true;
                 let start = WorktreeStart {
@@ -3625,12 +3653,22 @@ mod tests {
         assert_eq!(suffix.len(), 16);
         assert!(suffix.chars().all(|c| c.is_ascii_alphanumeric()));
 
-        // Two branches never repeat the same suffix, and a blank prefix
-        // falls back to the default rather than naming a branch `/…`.
+        // Two branches never repeat the same suffix.
         assert_ne!(worktree_branch("my-agent"), branch);
-        assert!(worktree_branch("   ").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
+    }
 
-        // Whitespace is invalid in a git branch name, so it becomes a dash.
+    #[test]
+    fn prefixes_are_normalized_to_valid_git_branch_names() {
+        // Characters git forbids in a ref name become dashes…
         assert!(worktree_branch("my agent").starts_with("my-agent/"));
+        assert!(worktree_branch("a:b").starts_with("a-b/"));
+        // …consecutive dots and slashes collapse, and a leading or
+        // trailing dot or slash is trimmed.
+        assert!(worktree_branch("a..b").starts_with("a.b/"));
+        assert!(worktree_branch(".foo/").starts_with("foo/"));
+        // A prefix left with nothing usable falls back to the default
+        // rather than naming a branch `/…`.
+        assert!(worktree_branch("   ").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
+        assert!(worktree_branch("...").starts_with(&format!("{DEFAULT_BRANCH_PREFIX}/")));
     }
 }
