@@ -1,6 +1,7 @@
 mod claude;
 mod git;
 mod markdown;
+mod mentions;
 mod permissions;
 mod pi;
 mod scrollbar;

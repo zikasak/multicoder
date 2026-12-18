@@ -2,11 +2,12 @@
 //! left and, in the center, the selected conversation with a prompt pinned
 //! below it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use claude_codes::{ClaudeModel, EffortLevel};
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, DefiniteLength, Entity, FocusHandle,
+    AnyElement, App, Bounds, ClipboardItem, Context, DefiniteLength, Entity, EntityId, FocusHandle,
     Focusable, KeystrokeEvent, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point,
     PromptLevel, ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
     anchored, deferred, div, point, prelude::*, px, rgb, size,
@@ -17,6 +18,7 @@ use uuid::Uuid;
 use crate::claude::{ClaudeEvent, ClaudeSession};
 use crate::git;
 use crate::markdown;
+use crate::mentions::{self, MentionListData, MentionRow, mention_list};
 use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
 use crate::scrollbar::{Scrollbar, ScrollbarState};
@@ -24,8 +26,8 @@ use crate::selectable::{TextRenderContext, TextSelectionStore, resolve_selection
 use crate::settings::{DEFAULT_BRANCH_PREFIX, Defaults, SettingsView};
 use crate::store::{Store, StoredAgent, StoredMessageKind, StoredRole, StoredWorktree};
 use crate::text_area::{
-    ModalModelRow, ModalRail, ModelModalData, RailState, SearchField, Submitted, TextArea,
-    ThinkingEffort, ToggleSelector, model_modal,
+    MentionKey, MentionKeyEvent, MentionTrigger, ModalModelRow, ModalRail, ModelModalData,
+    RailState, SearchField, Submitted, TextArea, ThinkingEffort, ToggleSelector, model_modal,
 };
 use crate::updater::{self, ReleaseInfo, UpdateEvent, UpdateState};
 use crate::worktree::{self, Removal};
@@ -759,6 +761,21 @@ pub(crate) fn agent_model_from_stored(stored: StoredAgent) -> AgentModel {
     }
 }
 
+/// The file picker opened by an `@` mention, while it is open.
+#[derive(Clone)]
+struct MentionState {
+    /// The prompt whose text holds the mention query.
+    prompt: Entity<TextArea>,
+    /// The `@` that opened the picker, and the caret when it did: the
+    /// span a pick replaces with the chosen file's path.
+    at: usize,
+    end: usize,
+    /// The query typed after the `@`, kept in the prompt's text.
+    query: String,
+    /// The folder the picker lists files from.
+    root: PathBuf,
+}
+
 pub struct Workspace {
     /// The database every project, conversation and message is written to.
     store: Store,
@@ -787,6 +804,20 @@ pub struct Workspace {
     modal_scrollbar: ScrollbarState,
     /// The modal's search field, shared across conversations.
     search: Entity<SearchField>,
+    /// The file picker opened by an `@` mention, while it is open.
+    mention: Option<MentionState>,
+    /// The keyboard-highlighted row of the picker's list.
+    mention_highlight: usize,
+    mention_scroll: ScrollHandle,
+    mention_scrollbar: ScrollbarState,
+    /// Folder listings already fetched, keyed by folder, so reopening
+    /// the picker is instant.
+    mention_cache: HashMap<PathBuf, Vec<String>>,
+    /// The folder listing being fetched, if one is.
+    mention_listing: Option<PathBuf>,
+    /// The `@` whose picker the user dismissed, so typing on in the same
+    /// token does not immediately reopen it.
+    mention_dismissed: Option<(EntityId, usize)>,
     /// The sidebar's right-click menu, while open.
     context_menu: Option<ContextMenu>,
     /// The conversation's text selection, shared with the selectable text
@@ -823,6 +854,13 @@ impl Workspace {
             modal_scroll: ScrollHandle::new(),
             modal_scrollbar: ScrollbarState::default(),
             search: cx.new(SearchField::new),
+            mention: None,
+            mention_highlight: 0,
+            mention_scroll: ScrollHandle::new(),
+            mention_scrollbar: ScrollbarState::default(),
+            mention_cache: HashMap::new(),
+            mention_listing: None,
+            mention_dismissed: None,
             context_menu: None,
             text_store: Default::default(),
             text_registry: Vec::new(),
@@ -844,6 +882,10 @@ impl Workspace {
     fn watch_prompt(prompt: &Entity<TextArea>, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(prompt, window, Self::send).detach();
         cx.subscribe_in(prompt, window, Self::on_selector_toggled)
+            .detach();
+        cx.subscribe_in(prompt, window, Self::on_mention_trigger)
+            .detach();
+        cx.subscribe_in(prompt, window, Self::on_mention_key)
             .detach();
     }
 
@@ -1208,8 +1250,15 @@ impl Workspace {
             conversation.scroll_handle.scroll_to_bottom();
             self.selected = Some(selection);
             // The picker configures one conversation; switching away closes
-            // it and the worktree source dropdown with it.
+            // it and the worktree source dropdown with it. The prompt keeps
+            // its own "picker open" flag, so reset it or its navigation keys
+            // stay captured when this conversation is opened again.
             self.modal_open = false;
+            if let Some(mention) = self.mention.take() {
+                let prompt = mention.prompt;
+                prompt.update(cx, |prompt, cx| prompt.set_mention_open(false, cx));
+            }
+            self.mention_dismissed = None;
             self.worktree_menu = WorktreeMenu::Closed;
             // A selection belongs to the conversation it was made in.
             self.text_store.clear();
@@ -1852,6 +1901,302 @@ impl Workspace {
         cx.notify();
     }
 
+    // --- File mentions -----------------------------------------------------
+
+    /// Opens, refreshes or closes the file picker as the prompt's text
+    /// forms or drops an `@` mention query.
+    fn on_mention_trigger(
+        &mut self,
+        prompt: &Entity<TextArea>,
+        event: &MentionTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(trigger) = &event.trigger else {
+            if self
+                .mention
+                .as_ref()
+                .is_some_and(|mention| mention.prompt == *prompt)
+            {
+                self.close_mention(window, cx);
+            }
+            // The token is gone; a later `@` may open the picker again.
+            self.mention_dismissed = None;
+            return;
+        };
+        // The picker was dismissed for this exact `@`; stay closed until
+        // the token ends or a new one starts, so escape is respected.
+        if self.mention_dismissed == Some((prompt.entity_id(), trigger.at)) {
+            return;
+        }
+        self.mention_dismissed = None;
+        let Some(at) = self.find_conversation(prompt) else {
+            return;
+        };
+        let root = self.projects[at.project].conversations[at.conversation]
+            .path(&self.projects[at.project].path)
+            .to_path_buf();
+        let was_open = self
+            .mention
+            .as_ref()
+            .is_some_and(|mention| mention.prompt == *prompt);
+        // A fresh open or a new query reshapes the list, so the highlight
+        // starts over: a stale index would point past the shorter results
+        // and Enter would then select nothing.
+        let list_changed = !was_open
+            || self
+                .mention
+                .as_ref()
+                .is_some_and(|mention| mention.query != trigger.query);
+        self.mention = Some(MentionState {
+            prompt: prompt.clone(),
+            at: trigger.at,
+            end: trigger.end,
+            query: trigger.query.clone(),
+            root: root.clone(),
+        });
+        if list_changed {
+            self.mention_highlight = 0;
+            // The highlight is back on the first row, so bring the scroll
+            // along; a reshaped list would otherwise leave it off-screen.
+            self.mention_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if !was_open {
+            self.ensure_mention_listing(root, window, cx);
+        }
+        // The picker is open: while it is, the prompt's navigation keys
+        // drive the list instead of the cursor.
+        prompt.update(cx, |prompt, cx| prompt.set_mention_open(true, cx));
+        cx.notify();
+    }
+
+    /// Drives the open picker from the prompt's navigation keys, which
+    /// the prompt forwards here while the picker is open.
+    fn on_mention_key(
+        &mut self,
+        prompt: &Entity<TextArea>,
+        event: &MentionKeyEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .mention
+            .as_ref()
+            .is_some_and(|mention| mention.prompt == *prompt)
+        {
+            return;
+        }
+        match event.key {
+            MentionKey::Up => self.mention_up(cx),
+            MentionKey::Down => self.mention_down(cx),
+            MentionKey::Select => self.mention_select(window, cx),
+            MentionKey::Dismiss => self.dismiss_mention(window, cx),
+        }
+    }
+
+    /// Closes the file picker and gives typing focus back to the prompt.
+    pub(crate) fn close_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mention) = self.mention.take() else {
+            return;
+        };
+        let prompt = mention.prompt.clone();
+        prompt.update(cx, |prompt, cx| prompt.set_mention_open(false, cx));
+        let focus = prompt.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the picker because the user dismissed it, remembering the
+    /// `@` so typing on in the same token does not immediately reopen it.
+    pub(crate) fn dismiss_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mention) = &self.mention {
+            self.mention_dismissed = Some((mention.prompt.entity_id(), mention.at));
+        }
+        self.close_mention(window, cx);
+    }
+
+    pub(crate) fn mention_up(&mut self, cx: &mut Context<Self>) {
+        self.move_mention_highlight(-1, cx);
+    }
+
+    pub(crate) fn mention_down(&mut self, cx: &mut Context<Self>) {
+        self.move_mention_highlight(1, cx);
+    }
+
+    fn move_mention_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.mention_row_count();
+        if len == 0 {
+            return;
+        }
+        let moved = self.mention_highlight as isize + delta;
+        self.mention_highlight = moved.clamp(0, len as isize - 1) as usize;
+        // Keep the selection in view: past the first screenful, moving the
+        // highlight would otherwise leave it scrolled out of sight.
+        self.mention_scroll.scroll_to_item(self.mention_highlight);
+        cx.notify();
+    }
+
+    /// The rows the current query matches.
+    fn mention_row_count(&self) -> usize {
+        let Some(mention) = &self.mention else {
+            return 0;
+        };
+        let Some(files) = self.mention_cache.get(&mention.root) else {
+            return 0;
+        };
+        mentions::rank_paths(files, &mention.query).len()
+    }
+
+    /// Confirms the picker with enter, running the highlighted file.
+    pub(crate) fn mention_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let highlight = self.mention_highlight;
+        self.mention_select_ix(highlight, window, cx);
+    }
+
+    /// Replaces the prompt's `@query` with the picked file's path and
+    /// closes the picker.
+    pub(crate) fn mention_select_ix(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mention) = self.mention.clone() else {
+            return;
+        };
+        let Some(files) = self.mention_cache.get(&mention.root) else {
+            // The listing is still running; there is nothing to pick.
+            return;
+        };
+        let ranked = mentions::rank_paths(files, &mention.query);
+        let Some(&file_ix) = ranked.get(ix) else {
+            return;
+        };
+        let path = files[file_ix].clone();
+        let (prompt, at, end) = (mention.prompt.clone(), mention.at, mention.end);
+        self.mention = None;
+        prompt.update(cx, |prompt, cx| {
+            prompt.set_mention_open(false, cx);
+            prompt.silence_mention_trigger();
+            prompt.replace_range(at..end, &format!("@{path}"), window, cx);
+        });
+        let focus = prompt.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Fills the picker's file listing on a background thread. Each fresh
+    /// open drops the cached snapshot first and re-lists, so the picker
+    /// shows its loading state instead of a folder the agent or the user
+    /// may have changed while the app was open. The in-flight guard keeps
+    /// one walk per folder at a time; the cache then holds the fresh
+    /// listing for filtering between keystrokes.
+    fn ensure_mention_listing(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Drop the cached snapshot before anything else: until the fresh
+        // scan lands the picker must not offer files it may have removed.
+        self.mention_cache.remove(&root);
+        if self.mention_listing.as_deref() == Some(root.as_path()) {
+            return;
+        }
+        self.mention_listing = Some(root.clone());
+        cx.spawn_in(window, async move |workspace, cx| {
+            let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+            let (run_root, tx) = (root.clone(), result_tx);
+            std::thread::spawn(move || {
+                let _ = tx.send(mentions::list_files(&run_root));
+            });
+            let files = result_rx.recv().await.unwrap_or_default();
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.mention_cache.insert(root.clone(), files);
+                    if workspace.mention_listing.as_deref() == Some(root.as_path()) {
+                        workspace.mention_listing = None;
+                    }
+                    // A picker still open on this folder sees its list now.
+                    if workspace
+                        .mention
+                        .as_ref()
+                        .is_some_and(|mention| mention.root == root)
+                    {
+                        // The fresh listing restarts the highlight, so the
+                        // scroll follows it back to the first row.
+                        workspace.mention_highlight = 0;
+                        workspace.mention_scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Everything the file picker renders, prepared for [`mention_list`].
+    fn mention_data(&self) -> Option<MentionListData> {
+        let mention = self.mention.as_ref()?;
+        let rows = match self.mention_cache.get(&mention.root) {
+            Some(files) => mentions::rank_paths(files, &mention.query)
+                .into_iter()
+                .map(|ix| MentionRow {
+                    path: SharedString::from(files[ix].clone()),
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let notice = if !self.mention_cache.contains_key(&mention.root) {
+            Some(SharedString::from("Loading files…"))
+        } else if rows.is_empty() {
+            Some(SharedString::from(if mention.query.trim().is_empty() {
+                "No files found"
+            } else {
+                "No matching files"
+            }))
+        } else {
+            None
+        };
+        let highlight = self.mention_highlight.min(rows.len().saturating_sub(1));
+        Some(MentionListData {
+            rows,
+            highlight,
+            notice,
+            scroll: self.mention_scroll.clone(),
+            scrollbar: self.mention_scrollbar.clone(),
+        })
+    }
+
+    /// The prompt with the mention picker floating directly above it,
+    /// when a picker is open for this conversation. Positioning the list
+    /// relative to the prompt keeps it attached in both the centered and
+    /// the pinned layouts.
+    fn render_prompt_with_mentions(
+        &self,
+        prompt: Entity<TextArea>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let picker = self
+            .mention
+            .as_ref()
+            .filter(|mention| mention.prompt == prompt)
+            .and_then(|_| self.mention_data());
+        let mut element = div().relative().w_full().child(prompt);
+        if let Some(data) = picker {
+            element = element.child(
+                div()
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .right_0()
+                    .mb_2()
+                    .child(mention_list(&data, cx)),
+            );
+        }
+        element
+    }
+
     pub(crate) fn modal_up(&mut self, cx: &mut Context<Self>) {
         self.move_highlight(-1, cx);
     }
@@ -2432,6 +2777,8 @@ impl Workspace {
     /// prompt since the deleted prompt held focus.
     fn reselect(&mut self, next: Option<Selection>, window: &mut Window, cx: &mut Context<Self>) {
         self.modal_open = false;
+        self.mention = None;
+        self.mention_dismissed = None;
         self.selected = None;
         self.text_store.clear();
         match next {
@@ -2459,6 +2806,14 @@ impl Workspace {
         let protected = self.project_paths();
         let project = &mut self.projects[at.project];
         let mut conversation = project.conversations.remove(at.conversation);
+        if self
+            .mention
+            .as_ref()
+            .is_some_and(|mention| mention.prompt == conversation.prompt)
+        {
+            self.mention = None;
+            self.mention_dismissed = None;
+        }
         let remaining = project.conversations.len();
         let project_path = project.path.clone();
         self.store.delete_conversation(conversation.db_id);
@@ -2499,6 +2854,14 @@ impl Workspace {
         };
         let protected = self.project_paths();
         let mut project = self.projects.remove(ix);
+        if project.conversations.iter().any(|conversation| {
+            self.mention
+                .as_ref()
+                .is_some_and(|mention| mention.prompt == conversation.prompt)
+        }) {
+            self.mention = None;
+            self.mention_dismissed = None;
+        }
         self.store.delete_project(project.db_id);
         // Stop the agents before their folders go.
         for conversation in &mut project.conversations {
@@ -3647,7 +4010,7 @@ impl Render for Workspace {
                                     .gap_3()
                                     .w_full()
                                     .max_w(px(CONTENT_MAX_WIDTH))
-                                    .child(prompt)
+                                    .child(self.render_prompt_with_mentions(prompt, cx))
                                     .child(self.render_workdir_picker(selection, conversation, cx)),
                             ),
                     )
@@ -3662,7 +4025,7 @@ impl Render for Workspace {
                                     .w_full()
                                     .max_w(px(CONTENT_MAX_WIDTH))
                                     .children(approval)
-                                    .child(prompt),
+                                    .child(self.render_prompt_with_mentions(prompt, cx)),
                             ),
                         )
                 }
