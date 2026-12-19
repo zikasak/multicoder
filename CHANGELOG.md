@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.14.0](https://github.com/zikasak/multicoder/compare/v0.13.0...v0.14.0) (2026-12-19)
+
+
+### Features
+
+* add Antigravity as an agent backend ([#54](https://github.com/zikasak/multicoder/issues/54)) ([d40a590](https://github.com/zikasak/multicoder/commit/d40a590b9aaf9779d46328a096e705698535a8a0))
+* answer agent questions mid-turn ([#55](https://github.com/zikasak/multicoder/issues/55)) ([52e4bb1](https://github.com/zikasak/multicoder/commit/52e4bb1ecb3376294bd330b0d3d3f1594ebfba89))
+* show tool commands and results in conversation blocks ([#53](https://github.com/zikasak/multicoder/issues/53)) ([5a28820](https://github.com/zikasak/multicoder/commit/5a288208efba5ad725ef7e4b3d69cd04cc1ca183))
+
+
+### Bug Fixes
+
+* **workspace:** only autoscroll a conversation while its end is on screen ([#51](https://github.com/zikasak/multicoder/issues/51)) ([945a089](https://github.com/zikasak/multicoder/commit/945a089574a5cad144ddc3613c8a77b00c1a5a44))
+
 ## [0.13.0](https://github.com/zikasak/multicoder/compare/v0.12.0...v0.13.0) (2026-12-18)
 
 
