@@ -42,6 +42,10 @@ const PROMPT_MAX_HEIGHT_WITH_CONVERSATION: f32 = 0.4;
 /// Sidebar titles taken from the first message are cut to this many characters.
 const TITLE_MAX_CHARS: usize = 60;
 const WORKTREE_GLYPH: &str = "⑂";
+/// How close to the bottom, in pixels, the conversation must be for
+/// streamed content to keep pulling it down. Scroll offsets round to two
+/// decimals and trackpad scrolling stops within a fraction of a pixel.
+const AT_END_TOLERANCE: Pixels = px(0.5);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -532,6 +536,23 @@ impl Conversation {
                 kind,
                 text: text.to_string(),
             });
+        }
+    }
+
+    /// Whether the conversation is scrolled to its very end. The handle's
+    /// offset tracks the user's scrolling as it happens, while
+    /// `max_offset` only catches up at the next layout, so content that
+    /// just arrived does not pull the end out of view.
+    fn at_end(&self) -> bool {
+        let max_offset = self.scroll_handle.max_offset().y;
+        -self.scroll_handle.offset().y >= max_offset - AT_END_TOLERANCE
+    }
+
+    /// Follows the stream only while the end is on screen — the user
+    /// scrolling up through a response must not be yanked back down.
+    fn autoscroll_to_end(&mut self) {
+        if self.at_end() {
+            self.scroll_handle.scroll_to_bottom();
         }
     }
 
@@ -1155,16 +1176,16 @@ impl Workspace {
             }
             AgentEvent::Claude(ClaudeEvent::Delta(text)) | AgentEvent::Pi(PiEvent::Delta(text)) => {
                 conversation.push_stream(BlockKind::Text, &text);
-                conversation.scroll_handle.scroll_to_bottom();
+                conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Thinking(text))
             | AgentEvent::Pi(PiEvent::Thinking(text)) => {
                 conversation.push_stream(BlockKind::Thinking, &text);
-                conversation.scroll_handle.scroll_to_bottom();
+                conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Tool(name)) | AgentEvent::Pi(PiEvent::Tool(name)) => {
                 conversation.push_stream(BlockKind::Tool, &name);
-                conversation.scroll_handle.scroll_to_bottom();
+                conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Model(model)) => {
                 conversation.reported_model = Some(model.into());
@@ -1172,13 +1193,13 @@ impl Workspace {
             AgentEvent::Claude(ClaudeEvent::Approval(request))
             | AgentEvent::Pi(PiEvent::Approval(request)) => {
                 conversation.approvals.push(request);
-                conversation.scroll_handle.scroll_to_bottom();
+                conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::TurnDone) | AgentEvent::Pi(PiEvent::TurnDone) => {
                 Self::finalize_blocks(conversation, &self.store);
                 conversation.blocks = None;
                 conversation.approvals.clear();
-                conversation.scroll_handle.scroll_to_bottom();
+                conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Failed(message))
             | AgentEvent::Pi(PiEvent::Failed(message)) => {
@@ -1197,7 +1218,7 @@ impl Workspace {
                     StoredMessageKind::Text,
                     &text,
                 );
-                conversation.scroll_handle.scroll_to_bottom();
+                conversation.autoscroll_to_end();
             }
         }
         cx.notify();
