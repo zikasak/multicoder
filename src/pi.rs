@@ -18,6 +18,12 @@
 //! RPC mode forwards as an `extension_ui_request`. Answering one means
 //! writing to pi's stdin without waiting for a command response, which
 //! [`PiRpcClient`] can't do, so sessions drive pi through [`PiProcess`].
+//!
+//! Questions: the same extension registers an `ask_user` tool the agent can
+//! call mid-turn; the tool opens a `ctx.ui.select` or `ctx.ui.input`
+//! dialog, which RPC mode forwards the same way. The app shows it as a
+//! [`PiEvent::Question`] and answers it with the user's pick, which becomes
+//! the tool's result the agent reads.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -35,6 +41,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::permissions::{self, ApprovalRequest, Permissions};
+use crate::questions::{Question, QuestionOption, QuestionRequest};
 
 // The provider and model a pi conversation runs on come from the CLI's
 // catalog via the picker; nothing is pinned in code, so a conversation with
@@ -149,6 +156,10 @@ pub enum PiEvent {
     },
     /// A tool call waits for the user; answer with [`PiSession::answer`].
     Approval(ApprovalRequest),
+    /// The agent asked the user a question mid-turn; answer it with
+    /// [`PiSession::answer_question`], or skip it with
+    /// [`PiSession::skip_question`].
+    Question(QuestionRequest),
     /// The CLI finished the turn with its `agent_end` event.
     TurnDone,
     /// The session could not carry the turn; the UI shows this as an error.
@@ -170,10 +181,21 @@ pub struct PiSession {
     _stop: Arc<oneshot::Sender<()>>,
 }
 
-/// The user's verdict on an [`ApprovalRequest`], by its id.
+/// The user's reply to a pending approval or question, by its id.
 struct Answer {
     id: String,
-    allow: bool,
+    reply: Reply,
+}
+
+/// What the user decided about a pending approval or question.
+enum Reply {
+    /// The verdict on a tool approval: allow or deny.
+    Decision(bool),
+    /// The answers to a question, one per question, in the order the agent
+    /// asked them.
+    Answered(Vec<String>),
+    /// The user skipped the question.
+    Skipped,
 }
 
 /// What the UI asks of a running session. Both kinds share one channel so
@@ -288,9 +310,25 @@ impl PiSession {
 
     /// Allows or denies the tool call behind a [`PiEvent::Approval`].
     pub fn answer(&self, id: &str, allow: bool) {
+        self.send_answer(id, Reply::Decision(allow));
+    }
+
+    /// Answers the question behind a [`PiEvent::Question`]; a pi question
+    /// carries one, so the answer is its single value.
+    pub fn answer_question(&self, id: &str, answers: Vec<String>) {
+        self.send_answer(id, Reply::Answered(answers));
+    }
+
+    /// Skips the question behind a [`PiEvent::Question`]; the agent sees
+    /// the skip as the tool's result.
+    pub fn skip_question(&self, id: &str) {
+        self.send_answer(id, Reply::Skipped);
+    }
+
+    fn send_answer(&self, id: &str, reply: Reply) {
         let _ = self.answers.send(Answer {
             id: id.to_string(),
-            allow,
+            reply,
         });
     }
 }
@@ -703,8 +741,9 @@ fn tool_result_text(result: &Value) -> String {
 }
 
 /// Answers one extension dialog. A `confirm` — the permission extension's,
-/// or any other extension's — goes to the user as an approval; the other
-/// dialogs have no UI here and are cancelled so the extension doesn't hang.
+/// or any other extension's — goes to the user as an approval, and a
+/// `select` or `input` as a question; the other dialogs have no UI here and
+/// are cancelled so the extension doesn't hang.
 async fn answer_ui_request(
     client: &mut PiProcess,
     request: &Value,
@@ -722,28 +761,76 @@ async fn answer_ui_request(
                 detail: permissions::truncate(text("message")),
             };
             let _ = channels.events.send(PiEvent::Approval(approval));
-            let allow = await_answer(&mut channels.answers, id).await;
+            let allow = matches!(
+                await_answer(&mut channels.answers, id).await,
+                Reply::Decision(true)
+            );
             json!({"type": "extension_ui_response", "id": id, "confirmed": allow})
         }
-        "select" | "input" | "editor" => {
-            json!({"type": "extension_ui_response", "id": id, "cancelled": true})
+        "select" | "input" => {
+            let _ = channels
+                .events
+                .send(PiEvent::Question(question_from_dialog(id, request)));
+            // The CLI holds the tool call until this answer; the agent
+            // waits on the dialog like it waits on an approval.
+            match await_answer(&mut channels.answers, id).await {
+                Reply::Answered(answers) => json!({
+                    "type": "extension_ui_response",
+                    "id": id,
+                    "value": answers.into_iter().next().unwrap_or_default(),
+                }),
+                _ => json!({"type": "extension_ui_response", "id": id, "cancelled": true}),
+            }
         }
+        "editor" => json!({"type": "extension_ui_response", "id": id, "cancelled": true}),
         // Notifications and status updates expect no answer.
         _ => return Ok(()),
     };
     client.write(&response).await
 }
 
-/// Waits for the user's answer to approval `id`. Answers to requests that
-/// are no longer pending are dropped; a closed channel — the conversation
-/// went away — denies.
-async fn await_answer(answers: &mut mpsc::UnboundedReceiver<Answer>, id: &str) -> bool {
+/// One extension dialog as a [`QuestionRequest`]: a `select` carries the
+/// options the extension offers, an `input` takes a free-form answer.
+fn question_from_dialog(id: &str, request: &Value) -> QuestionRequest {
+    let options = request
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|label| QuestionOption {
+                    label: label.to_string(),
+                    description: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    QuestionRequest {
+        id: id.to_string(),
+        questions: vec![Question {
+            question: request
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            header: String::new(),
+            options,
+            multi_select: false,
+        }],
+    }
+}
+
+/// Waits for the user's answer to approval or question `id`. Answers to
+/// requests that are no longer pending are dropped; a closed channel — the
+/// conversation went away — reads as a skip, which denies or cancels.
+async fn await_answer(answers: &mut mpsc::UnboundedReceiver<Answer>, id: &str) -> Reply {
     while let Some(answer) = answers.recv().await {
         if answer.id == id {
-            return answer.allow;
+            return answer.reply;
         }
     }
-    false
+    Reply::Skipped
 }
 
 #[cfg(test)]
@@ -796,6 +883,7 @@ mod tests {
                         session.answer(&request.id, allow);
                         approvals.push(request);
                     }
+                    PiEvent::Question(request) => session.skip_question(&request.id),
                 }
             }
             (text, done, failed, approvals)
@@ -925,6 +1013,97 @@ mod tests {
         );
     }
 
+    /// Live test: the agent calls the extension's `ask_user` tool, and its
+    /// dialog reaches the conversation as a question carrying the options
+    /// the agent offered; the answer goes back as the tool's result, and the
+    /// agent names it in its reply. Walks the catalog like
+    /// [`session_answers_a_prompt`]. Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn session_answers_a_question() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-pi-question-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let models = runtime()
+            .block_on(list_models().recv())
+            .expect("the model list closed without a result")
+            .expect("list_models failed");
+        assert!(!models.is_empty(), "the catalog lists no models");
+
+        let prompt = "Use the ask_user tool exactly once, asking exactly the question \
+                      'Which fruit do you prefer?' with exactly these options: Apple, Banana. \
+                      After I answer, reply with exactly one sentence naming the fruit I picked.";
+        let mut problems = Vec::new();
+        for model in models.iter().take(8) {
+            let (session, mut events) = PiSession::start(
+                &dir,
+                Some(&model.provider),
+                Some(&model.id),
+                "off",
+                &Uuid::new_v4().to_string(),
+                Permissions::Supervised,
+            );
+            session.send(prompt);
+            let (text, done, failed, question) = runtime().block_on(async {
+                let mut text = String::new();
+                let mut done = false;
+                let mut failed = None;
+                let mut question = None;
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PiEvent::Delta(delta) => text.push_str(&delta),
+                        PiEvent::TurnDone => {
+                            done = true;
+                            break;
+                        }
+                        PiEvent::Failed(err) => {
+                            failed = Some(err);
+                            break;
+                        }
+                        PiEvent::Question(request) => {
+                            session.answer_question(&request.id, vec!["Banana".to_string()]);
+                            question = Some(request);
+                        }
+                        _ => {}
+                    }
+                }
+                (text, done, failed, question)
+            });
+            drop(session);
+
+            if done
+                && text.to_lowercase().contains("banana")
+                && let Some(question) = question
+            {
+                assert_eq!(question.questions.len(), 1);
+                let asked = &question.questions[0];
+                assert!(
+                    asked.question.to_lowercase().contains("fruit"),
+                    "the question lost its text: {asked:?}"
+                );
+                let labels: Vec<&str> = asked.options.iter().map(|o| o.label.as_str()).collect();
+                assert_eq!(labels, ["Apple", "Banana"]);
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            problems.push(match failed {
+                Some(err) => format!("{}: {err}", model.id),
+                None => format!(
+                    "{}: the question never came back answered: {text:?}",
+                    model.id
+                ),
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!(
+            "no catalog model answered a question:\n{}",
+            problems.join("\n")
+        );
+    }
+
     /// Live smoke test: a reasoning model at a thinking level streams its
     /// thinking text alongside its reply — the [`PiEvent::Thinking`]s the
     /// conversation renders live (needs `pi` on PATH and a working
@@ -983,6 +1162,7 @@ mod tests {
                         // The prompt needs no tool, but a call that
                         // arrives anyway must not hang the test.
                         PiEvent::Approval(request) => session.answer(&request.id, false),
+                        PiEvent::Question(request) => session.skip_question(&request.id),
                         _ => {}
                     }
                 }

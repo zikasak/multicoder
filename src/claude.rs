@@ -24,6 +24,11 @@
 //! and every prompt the CLI then raises arrives as a `can_use_tool` request,
 //! which the app passes to the user as [`ClaudeEvent::Approval`] only when
 //! its verdict is ask. Deny rules still apply in every mode.
+//!
+//! Questions: the `AskUserQuestion` tool raises its `can_use_tool` request
+//! in every mode — a question is not an approval — and the app passes the
+//! agent's questions to the user as [`ClaudeEvent::Question`], answering
+//! the request with their picks through the CLI's answer contract.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,15 +36,17 @@ use std::sync::{Arc, OnceLock};
 
 use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent, ToolResultContent};
 use claude_codes::{
-    AsyncClient, ClaudeCliBuilder, ClaudeInput, ClaudeModel, ClaudeOutput, ControlRequest,
-    ControlRequestPayload, ControlResponse, ControlResponsePayload, EffortLevel, InitializeRequest,
-    PermissionMode,
+    AskUserQuestionInput, AsyncClient, ClaudeCliBuilder, ClaudeInput, ClaudeModel, ClaudeOutput,
+    ControlRequest, ControlRequestPayload, ControlResponse, ControlResponsePayload, EffortLevel,
+    InitializeRequest, PermissionMode, ToolPermissionRequest,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::permissions::{self, ApprovalRequest, Permissions};
+use crate::questions::{Question, QuestionOption, QuestionRequest};
 
 /// What a conversation's Claude session streams back to the UI.
 #[derive(Debug)]
@@ -72,6 +79,10 @@ pub enum ClaudeEvent {
     Model(String),
     /// A tool call waits for the user; answer with [`ClaudeSession::answer`].
     Approval(ApprovalRequest),
+    /// The agent asked the user a question mid-turn; answer it with
+    /// [`ClaudeSession::answer_question`], or skip it with
+    /// [`ClaudeSession::skip_question`].
+    Question(QuestionRequest),
     /// The CLI finished the turn with its `result` frame.
     TurnDone,
     /// The session could not carry the turn; the UI shows this as an error.
@@ -93,10 +104,21 @@ pub struct ClaudeSession {
     _stop: Arc<oneshot::Sender<()>>,
 }
 
-/// The user's verdict on an [`ApprovalRequest`], by its id.
+/// The user's reply to a pending approval or question, by its id.
 struct Answer {
     id: String,
-    allow: bool,
+    reply: Reply,
+}
+
+/// What the user decided about a pending approval or question.
+enum Reply {
+    /// The verdict on a tool approval: allow or deny.
+    Decision(bool),
+    /// The answers to a question, one per question, in the order the agent
+    /// asked them.
+    Answered(Vec<String>),
+    /// The user skipped the question.
+    Skipped,
 }
 
 /// What the UI asks of a running session. Both kinds share one channel so
@@ -257,9 +279,25 @@ impl ClaudeSession {
 
     /// Allows or denies the tool call behind an [`ClaudeEvent::Approval`].
     pub fn answer(&self, id: &str, allow: bool) {
+        self.send_answer(id, Reply::Decision(allow));
+    }
+
+    /// Answers the questions behind a [`ClaudeEvent::Question`], one answer
+    /// per question, in the order the agent asked them.
+    pub fn answer_question(&self, id: &str, answers: Vec<String>) {
+        self.send_answer(id, Reply::Answered(answers));
+    }
+
+    /// Skips the questions behind a [`ClaudeEvent::Question`]; the agent
+    /// sees the skip as the tool's result.
+    pub fn skip_question(&self, id: &str) {
+        self.send_answer(id, Reply::Skipped);
+    }
+
+    fn send_answer(&self, id: &str, reply: Reply) {
         let _ = self.answers.send(Answer {
             id: id.to_string(),
-            allow,
+            reply,
         });
     }
 }
@@ -535,6 +573,15 @@ async fn run_turn(
                         &request.request_id,
                         pre_tool_use(run, &hook.input),
                     ),
+                    ControlRequestPayload::CanUseTool(call)
+                        if call.tool_name == "AskUserQuestion" =>
+                    {
+                        // A question is not an approval: the answers are the
+                        // tool's result, so they go back keyed onto the
+                        // questions rather than as a bare allow.
+                        ask_user_question(call, &request.request_id, events, &mut channels.answers)
+                            .await
+                    }
                     // A prompt the mode doesn't call for, raised by an ask
                     // rule or the CLI's own checks: the mode wins.
                     ControlRequestPayload::CanUseTool(call)
@@ -544,19 +591,7 @@ async fn run_turn(
                         call.allow(&request.request_id)
                     }
                     ControlRequestPayload::CanUseTool(call) => {
-                        let approval = ApprovalRequest {
-                            id: request.request_id.clone(),
-                            title: format!("Claude wants to use {}", call.tool_name),
-                            detail: permissions::describe_input(&call.input),
-                        };
-                        let _ = events.send(ClaudeEvent::Approval(approval));
-                        // The CLI holds the call until this answer; other
-                        // requests wait unread on stdout meanwhile.
-                        if await_answer(&mut channels.answers, &request.request_id).await {
-                            call.allow(&request.request_id)
-                        } else {
-                            call.deny("The user denied this action.", &request.request_id)
-                        }
+                        ask_approval(call, &request.request_id, events, &mut channels.answers).await
                     }
                     _ => {
                         ControlResponse::error(&request.request_id, "Not supported by this client")
@@ -666,16 +701,84 @@ fn pre_tool_use(run: &ClaudeRun, input: &Value) -> Value {
     })
 }
 
-/// Waits for the user's answer to approval `id`. Answers to requests that
-/// are no longer pending are dropped; a closed channel — the conversation
-/// went away — denies.
-async fn await_answer(answers: &mut mpsc::UnboundedReceiver<Answer>, id: &str) -> bool {
+/// Puts a tool call the agent is waiting on to the user as an approval, and
+/// answers the call with their verdict. The CLI holds the call until the
+/// answer; other requests wait unread on stdout meanwhile.
+async fn ask_approval(
+    call: &ToolPermissionRequest,
+    request_id: &str,
+    events: &mpsc::UnboundedSender<ClaudeEvent>,
+    answers: &mut mpsc::UnboundedReceiver<Answer>,
+) -> ControlResponse {
+    let approval = ApprovalRequest {
+        id: request_id.to_string(),
+        title: format!("Claude wants to use {}", call.tool_name),
+        detail: permissions::describe_input(&call.input),
+    };
+    let _ = events.send(ClaudeEvent::Approval(approval));
+    if let Reply::Decision(true) = await_answer(answers, request_id).await {
+        call.allow(request_id)
+    } else {
+        call.deny("The user denied this action.", request_id)
+    }
+}
+
+/// Answers an `AskUserQuestion` ask: the agent's questions go to the user as
+/// a [`ClaudeEvent::Question`], and their answers go back through the typed
+/// helper, which preserves the questions array the CLI's wire contract
+/// requires. An input that doesn't parse falls back to a plain approval.
+async fn ask_user_question(
+    call: &ToolPermissionRequest,
+    request_id: &str,
+    events: &mpsc::UnboundedSender<ClaudeEvent>,
+    answers: &mut mpsc::UnboundedReceiver<Answer>,
+) -> ControlResponse {
+    let Ok(parsed) = serde_json::from_value::<AskUserQuestionInput>(call.input.clone()) else {
+        return ask_approval(call, request_id, events, answers).await;
+    };
+    let request = QuestionRequest {
+        id: request_id.to_string(),
+        questions: parsed
+            .questions
+            .iter()
+            .map(|question| Question {
+                question: question.question.clone(),
+                header: question.header.clone(),
+                options: question
+                    .options
+                    .iter()
+                    .map(|option| QuestionOption {
+                        label: option.label.clone(),
+                        description: option.description.clone(),
+                    })
+                    .collect(),
+                multi_select: question.multi_select,
+            })
+            .collect(),
+    };
+    let _ = events.send(ClaudeEvent::Question(request));
+    match await_answer(answers, request_id).await {
+        Reply::Answered(values) => {
+            let by_index: HashMap<usize, String> = values.into_iter().enumerate().collect();
+            match call.answer_questions(&by_index, request_id) {
+                Ok(response) => response,
+                Err(err) => call.deny(format!("The answer couldn't be sent: {err}"), request_id),
+            }
+        }
+        _ => call.deny("The user skipped this question.", request_id),
+    }
+}
+
+/// Waits for the user's answer to approval or question `id`. Answers to
+/// requests that are no longer pending are dropped; a closed channel — the
+/// conversation went away — reads as a skip, which denies.
+async fn await_answer(answers: &mut mpsc::UnboundedReceiver<Answer>, id: &str) -> Reply {
     while let Some(answer) = answers.recv().await {
         if answer.id == id {
-            return answer.allow;
+            return answer.reply;
         }
     }
-    false
+    Reply::Skipped
 }
 
 #[cfg(test)]
@@ -752,6 +855,7 @@ mod tests {
                         session.answer(&request.id, allow);
                         approvals.push(request);
                     }
+                    ClaudeEvent::Question(request) => session.skip_question(&request.id),
                 }
             }
             assert!(done, "the turn never completed");
@@ -821,6 +925,74 @@ mod tests {
         assert!(approvals.is_empty(), "an edit asked first: {approvals:?}");
         assert!(dir.join("notes.txt").exists(), "the edit didn't run");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live test: the agent's `AskUserQuestion` ask reaches the conversation
+    /// as a question carrying the agent's options, and the user's pick goes
+    /// back as the answer the agent reads and names in its reply. Needs
+    /// `claude` on PATH and a signed-in account. Run with:
+    ///   cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn session_answers_a_question() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicoder-claude-question-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (session, mut events) = ClaudeSession::start(
+            &dir,
+            ClaudeModel::Sonnet,
+            None,
+            Uuid::new_v4(),
+            false,
+            Permissions::Supervised,
+        );
+        session.send(
+            "Invoke the AskUserQuestion tool exactly once with this exact payload:\n\
+             questions = [{ question: 'Which color do you prefer?', header: 'Color', \
+             options: [{label: 'Red', description: 'A warm color'}, {label: 'Blue', description: 'A cool color'}], multiSelect: false }]\n\
+             After you receive my answer, reply with exactly one sentence that names the color I picked.",
+        );
+        let (text, question) = runtime().block_on(async {
+            let mut text = String::new();
+            let mut question = None;
+            let mut done = false;
+            while let Some(event) = events.recv().await {
+                match event {
+                    ClaudeEvent::Delta(delta) => text.push_str(&delta),
+                    ClaudeEvent::TurnDone => {
+                        done = true;
+                        break;
+                    }
+                    ClaudeEvent::Failed(err) => panic!("session failed: {err}"),
+                    ClaudeEvent::Question(request) => {
+                        session.answer_question(&request.id, vec!["Blue".to_string()]);
+                        question = Some(request);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(done, "the turn never completed");
+            (text, question)
+        });
+        drop(session);
+
+        let question = question.expect("the agent never asked");
+        assert_eq!(question.questions.len(), 1);
+        let asked = &question.questions[0];
+        assert_eq!(asked.question, "Which color do you prefer?");
+        assert_eq!(asked.header, "Color");
+        assert!(!asked.multi_select);
+        let labels: Vec<&str> = asked.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Red", "Blue"]);
+        assert!(
+            text.to_lowercase().contains("blue"),
+            "the agent never saw the answer: {text:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

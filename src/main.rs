@@ -5,6 +5,7 @@ mod markdown;
 mod mentions;
 mod permissions;
 mod pi;
+mod questions;
 mod scrollbar;
 mod selectable;
 mod settings;
@@ -37,6 +38,13 @@ fn main() {
         updater::cleanup_after_update();
 
         text_area::bind_keys(cx);
+        // Enter in the question card answers the pending question, the way
+        // the model modal's Enter confirms the picker.
+        cx.bind_keys([KeyBinding::new(
+            "enter",
+            workspace::SubmitQuestion,
+            Some(workspace::QUESTION_KEY_CONTEXT),
+        )]);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-,", OpenSettings, None),

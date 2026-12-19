@@ -63,13 +63,14 @@ const DETAIL_MAX_CHARS: usize = 2000;
 /// A readable summary of a tool call's input: the field a reviewer cares
 /// about when the tool has one, the arguments as JSON otherwise.
 pub fn describe_input(input: &Value) -> String {
-    const KEYS: [&str; 6] = [
+    const KEYS: [&str; 7] = [
         "command",
         "file_path",
         "path",
         "notebook_path",
         "url",
         "pattern",
+        "question",
     ];
     let detail = KEYS
         .iter()

@@ -1840,6 +1840,9 @@ fn thinking_column(data: &ModelModalData, cx: &mut Context<Workspace>) -> impl I
 /// The modal's one-line search input: the query filtering the model list.
 pub struct SearchField {
     focus_handle: FocusHandle,
+    /// The element id, unique among the window's elements: more than one
+    /// field can be on screen at a time.
+    element_id: String,
     value: String,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -1852,8 +1855,15 @@ pub struct SearchField {
 
 impl SearchField {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_id("search-field", cx)
+    }
+
+    /// A field under an element id of its own, for screens that hold more
+    /// than one at a time.
+    pub fn with_id(element_id: impl Into<String>, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            element_id: element_id.into(),
             value: String::new(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -2101,7 +2111,7 @@ impl Render for SearchField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
         div()
-            .id("search-field")
+            .id(self.element_id.clone())
             .track_focus(&self.focus_handle)
             .key_context(SEARCH_FIELD_KEY_CONTEXT)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
