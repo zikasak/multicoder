@@ -10,7 +10,8 @@ use crate::permissions::Permissions;
 use crate::store::StoredDefaults;
 use crate::text_area::{SearchField, ThinkingEffort};
 use crate::workspace::{
-    AgentModel, PiModelsState, Workspace, agent_model_from_stored, stored_agent,
+    AgentModel, AntigravityModelsState, PiModelsState, Workspace, agent_model_from_stored,
+    stored_agent,
 };
 
 /// The prefix new worktree branches are named under — `<prefix>/<16 random
@@ -72,7 +73,7 @@ impl Defaults {
 
 /// One row of the settings window's model list.
 enum ModelRow {
-    /// A section header naming Claude or a pi provider.
+    /// A section header naming Claude, Antigravity, or a pi provider.
     Header(SharedString),
     /// A model the default can run on, and the default clicking it sets.
     Model {
@@ -80,8 +81,18 @@ enum ModelRow {
         selected: bool,
         choice: AgentModel,
     },
-    /// pi's catalog is loading or failed to load; `retry` re-runs the load.
-    Notice { text: SharedString, retry: bool },
+    /// A catalog is loading or failed to load; `retry` re-runs the load.
+    Notice {
+        text: SharedString,
+        retry: Option<Catalog>,
+    },
+}
+
+/// Which catalog a notice's retry button refetches.
+#[derive(Clone, Copy)]
+enum Catalog {
+    Pi,
+    Antigravity,
 }
 
 /// The settings window's root view: the defaults new conversations start
@@ -102,10 +113,11 @@ impl SettingsView {
     ) -> Self {
         // Re-render whenever the workspace's defaults or pi's catalog change.
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-        // The model list's pi half needs the catalog; fetch it once, the
-        // way the conversation's picker does.
+        // The model list's Antigravity and pi halves need their catalogs;
+        // fetch them once, the way the conversation's picker does.
         workspace.update(cx, |workspace, cx| {
-            workspace.ensure_pi_models_loaded(window, cx)
+            workspace.ensure_agy_models_loaded(window, cx);
+            workspace.ensure_pi_models_loaded(window, cx);
         });
         // The prefix input starts from the stored default, and every
         // keystroke applies at once, the way the rest of the window does.
@@ -127,9 +139,14 @@ impl SettingsView {
         Self { workspace, prefix }
     }
 
-    /// The model list's rows: Claude's aliases first, then pi's catalog
-    /// grouped by provider — or a notice while it loads or after a failure.
-    fn model_rows(defaults: &Defaults, pi_models: &PiModelsState) -> Vec<ModelRow> {
+    /// The model list's rows: Claude's aliases first, then Antigravity's
+    /// catalog, then pi's grouped by provider — or a notice while a catalog
+    /// loads or after a failure.
+    fn model_rows(
+        defaults: &Defaults,
+        agy_models: &AntigravityModelsState,
+        pi_models: &PiModelsState,
+    ) -> Vec<ModelRow> {
         let mut rows = vec![ModelRow::Header("Claude".into())];
         for model in Workspace::claude_model_choices() {
             let selected = matches!(
@@ -144,6 +161,39 @@ impl SettingsView {
                     thinking: defaults.agent.thinking(),
                 },
             });
+        }
+        match agy_models {
+            AntigravityModelsState::Loaded(models) => {
+                rows.push(ModelRow::Header("Antigravity".into()));
+                for model in models {
+                    let selected = matches!(
+                        &defaults.agent,
+                        AgentModel::Antigravity { model: current, .. }
+                            if current.as_str() == model.id.as_str()
+                    );
+                    let name = if model.name.trim().is_empty() {
+                        SharedString::from(model.id.clone())
+                    } else {
+                        model.name.clone().into()
+                    };
+                    rows.push(ModelRow::Model {
+                        name,
+                        selected,
+                        choice: AgentModel::Antigravity {
+                            model: SharedString::from(model.id.clone()),
+                            thinking: defaults.agent.thinking(),
+                        },
+                    });
+                }
+            }
+            AntigravityModelsState::Failed(err) => rows.push(ModelRow::Notice {
+                text: SharedString::from(format!("Couldn't load Antigravity's models: {err}")),
+                retry: Some(Catalog::Antigravity),
+            }),
+            _ => rows.push(ModelRow::Notice {
+                text: "Loading Antigravity's models…".into(),
+                retry: None,
+            }),
         }
         match pi_models {
             PiModelsState::Loaded(models) => {
@@ -189,11 +239,11 @@ impl SettingsView {
             }
             PiModelsState::Failed(err) => rows.push(ModelRow::Notice {
                 text: SharedString::from(format!("Couldn't load pi's models: {err}")),
-                retry: true,
+                retry: Some(Catalog::Pi),
             }),
             _ => rows.push(ModelRow::Notice {
                 text: "Loading pi's models…".into(),
-                retry: false,
+                retry: None,
             }),
         }
         rows
@@ -208,6 +258,7 @@ impl SettingsView {
         let current = defaults.agent.thinking();
         let reasoning = match &defaults.agent {
             AgentModel::Claude { .. } => true,
+            AgentModel::Antigravity { .. } => true,
             AgentModel::Pi {
                 provider, model, ..
             } => match pi_models {
@@ -236,8 +287,9 @@ impl Render for SettingsView {
         // Snapshot the state the controls render from, so the borrow of
         // the workspace ends before the click listeners borrow the context.
         let defaults = self.workspace.read(cx).defaults.clone();
+        let agy_models = self.workspace.read(cx).agy_models().clone();
         let pi_models = self.workspace.read(cx).pi_models().clone();
-        let model_rows = Self::model_rows(&defaults, &pi_models);
+        let model_rows = Self::model_rows(&defaults, &agy_models, &pi_models);
         let thinking = Self::thinking_choices(&defaults, &pi_models);
 
         let section =
@@ -380,7 +432,7 @@ impl Render for SettingsView {
                                         .text_sm()
                                         .text_color(rgb(0x6c7086))
                                         .child(text);
-                                    if retry {
+                                    if let Some(catalog) = retry {
                                         notice = notice.child(
                                             div()
                                                 .id(("default-model-retry", ix))
@@ -388,9 +440,16 @@ impl Render for SettingsView {
                                                 .text_color(rgb(0x89b4fa))
                                                 .hover(|style| style.text_color(rgb(0xb4befe)))
                                                 .child("Try again")
-                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.workspace.update(cx, |workspace, cx| {
-                                                        workspace.ensure_pi_models_loaded(window, cx)
+                                                        match catalog {
+                                                            Catalog::Pi => {
+                                                                workspace.ensure_pi_models_loaded(window, cx)
+                                                            }
+                                                            Catalog::Antigravity => {
+                                                                workspace.ensure_agy_models_loaded(window, cx)
+                                                            }
+                                                        }
                                                     });
                                                 })),
                                         );

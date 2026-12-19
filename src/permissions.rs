@@ -79,6 +79,19 @@ pub fn describe_input(input: &Value) -> String {
     truncate(&detail)
 }
 
+/// A readable summary of an Antigravity tool call's arguments: the field a
+/// reviewer cares about when the tool has one, the arguments as JSON
+/// otherwise. Antigravity names its argument fields capitalized.
+pub fn describe_tool_args(input: &Value) -> String {
+    const KEYS: [&str; 5] = ["CommandLine", "Path", "Url", "Query", "Pattern"];
+    let detail = KEYS
+        .iter()
+        .find_map(|key| input.get(*key).and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string_pretty(input).unwrap_or_default());
+    truncate(&detail)
+}
+
 pub fn truncate(text: &str) -> String {
     if text.chars().count() > DETAIL_MAX_CHARS {
         let cut: String = text.chars().take(DETAIL_MAX_CHARS).collect();
@@ -112,5 +125,18 @@ mod tests {
             "/tmp/a.rs"
         );
         assert!(describe_input(&json!({"query": "x"})).contains("\"query\""));
+    }
+
+    #[test]
+    fn describe_tool_args_prefers_the_meaningful_field() {
+        assert_eq!(
+            describe_tool_args(&json!({"CommandLine": "npm test", "WaitMsBeforeAsync": 5000})),
+            "npm test"
+        );
+        assert_eq!(
+            describe_tool_args(&json!({"Content": "hello", "Path": "/tmp/notes.txt"})),
+            "/tmp/notes.txt"
+        );
+        assert!(describe_tool_args(&json!({"other": 1})).contains("other"));
     }
 }
