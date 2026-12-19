@@ -131,10 +131,22 @@ pub enum PiEvent {
     Delta(String),
     /// Incremental thinking text for the turn in progress.
     Thinking(String),
-    /// The agent invoked a tool; the string names the tool. Tool calls
-    /// arrive where they happen in the turn, so blocks of any kind keep
-    /// the order the agent produced them in.
-    Tool(String),
+    /// The agent invoked a tool: its id, the tool's name, and a readable
+    /// summary of the call's arguments. Tool calls arrive where their
+    /// execution starts, so blocks of any kind keep the order the agent
+    /// produced them in.
+    Tool {
+        id: String,
+        name: String,
+        detail: String,
+    },
+    /// The result of a tool call, by the call's id; a failed call marks
+    /// `is_error`.
+    ToolResult {
+        id: String,
+        text: String,
+        is_error: bool,
+    },
     /// A tool call waits for the user; answer with [`PiSession::answer`].
     Approval(ApprovalRequest),
     /// The CLI finished the turn with its `agent_end` event.
@@ -624,11 +636,29 @@ async fn run_turn(client: &mut PiProcess, prompt: &str, channels: &mut Channels)
             // belong to that tool's own work and stay out of the
             // conversation's stream.
             Ok(Some(PiFrame::ToolExecutionStart {
+                tool_call_id,
                 tool_name,
+                args,
+                parent_tool_call_id: None,
+            })) => {
+                let _ = channels.events.send(PiEvent::Tool {
+                    id: tool_call_id.clone(),
+                    name: tool_name.clone(),
+                    detail: permissions::describe_input(&args),
+                });
+            }
+            Ok(Some(PiFrame::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                is_error,
                 parent_tool_call_id: None,
                 ..
             })) => {
-                let _ = channels.events.send(PiEvent::Tool(tool_name.clone()));
+                let _ = channels.events.send(PiEvent::ToolResult {
+                    id: tool_call_id.clone(),
+                    text: tool_result_text(&result),
+                    is_error,
+                });
             }
             Ok(Some(PiFrame::Unknown {
                 event_type,
@@ -647,6 +677,27 @@ async fn run_turn(client: &mut PiProcess, prompt: &str, channels: &mut Channels)
             Err(err) => {
                 return Turn::Broken(format!("pi stopped answering: {err}"));
             }
+        }
+    }
+}
+
+/// A tool result as text: the model-facing content blocks' text when the
+/// result carries them, a bare string as it is, and anything else as JSON.
+fn tool_result_text(result: &Value) -> String {
+    match result {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => {
+            if let Some(parts) = other.get("content").and_then(Value::as_array) {
+                let text: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect();
+                if !text.is_empty() {
+                    return text.join("\n");
+                }
+            }
+            other.to_string()
         }
     }
 }
@@ -737,7 +788,10 @@ mod tests {
                         failed = Some(err);
                         break;
                     }
-                    PiEvent::TurnStart | PiEvent::Thinking(_) | PiEvent::Tool(_) => {}
+                    PiEvent::TurnStart
+                    | PiEvent::Thinking(_)
+                    | PiEvent::Tool { .. }
+                    | PiEvent::ToolResult { .. } => {}
                     PiEvent::Approval(request) => {
                         session.answer(&request.id, allow);
                         approvals.push(request);
