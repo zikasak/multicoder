@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, DefiniteLength, Entity, EntityId, FocusHandle,
     Focusable, KeystrokeEvent, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point,
     PromptLevel, ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    anchored, deferred, div, point, prelude::*, px, rgb, size,
+    actions, anchored, deferred, div, point, prelude::*, px, rgb, size,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -22,6 +22,7 @@ use crate::markdown;
 use crate::mentions::{self, MentionListData, MentionRow, mention_list};
 use crate::permissions::{ApprovalRequest, Permissions};
 use crate::pi::{self, PiEvent, PiModel, PiSession};
+use crate::questions::QuestionRequest;
 use crate::scrollbar::{Scrollbar, ScrollbarState};
 use crate::selectable::{TextRenderContext, TextSelectionStore, resolve_selection};
 use crate::settings::{DEFAULT_BRANCH_PREFIX, Defaults, SettingsView};
@@ -33,6 +34,11 @@ use crate::text_area::{
 use crate::updater::{self, ReleaseInfo, UpdateEvent, UpdateState};
 use crate::worktree::{self, Removal};
 use rand::distr::{Alphanumeric, SampleString};
+
+actions!(workspace, [SubmitQuestion]);
+
+/// The question card's key context: Enter submits the user's answer.
+pub(crate) const QUESTION_KEY_CONTEXT: &str = "QuestionCard";
 
 const CONTENT_MAX_WIDTH: f32 = 720.;
 const SCROLLBAR_WIDTH: f32 = 12.;
@@ -326,6 +332,26 @@ impl Backend {
             Self::Antigravity(session) => session.answer(id, allow),
         }
     }
+
+    /// Passes the user's answers to a question the session is waiting on.
+    fn answer_question(&self, id: &str, answers: Vec<String>) {
+        match self {
+            Self::Claude(session) => session.answer_question(id, answers),
+            Self::Pi(session) => session.answer_question(id, answers),
+            // Antigravity speaks a protocol without mid-turn questions, so
+            // no question ever reaches it.
+            Self::Antigravity(_) => {}
+        }
+    }
+
+    /// Skips a question the session is waiting on.
+    fn skip_question(&self, id: &str) {
+        match self {
+            Self::Claude(session) => session.skip_question(id),
+            Self::Pi(session) => session.skip_question(id),
+            Self::Antigravity(_) => {}
+        }
+    }
 }
 
 /// A conversation's agent event stream, from whichever backend drives it.
@@ -433,6 +459,18 @@ struct WorktreeStart {
     project_path: PathBuf,
 }
 
+/// The user's in-progress answers to a pending [`QuestionRequest`]: the
+/// options picked and the text typed for each of its questions. Typed text
+/// wins over picks at send, and picking an option clears that question's
+/// text — the last action is the answer.
+#[derive(Default)]
+struct QuestionState {
+    /// The picked option labels per question; empty where nothing is picked.
+    picks: Vec<Vec<String>>,
+    /// One free-text field per question.
+    fields: Vec<Entity<SearchField>>,
+}
+
 struct Conversation {
     /// The conversation's row in the store, or 0 when the store is
     /// disabled and nothing is persisted.
@@ -473,6 +511,10 @@ struct Conversation {
     permissions: Permissions,
     /// Tool calls the agent is waiting on the user for, oldest first.
     approvals: Vec<ApprovalRequest>,
+    /// Questions the agent asked the user and waits on, oldest first.
+    questions: Vec<QuestionRequest>,
+    /// The user's in-progress answers to the oldest pending question.
+    question_state: Option<QuestionState>,
     /// The conversation's agent session, started with its first prompt.
     agent: Option<Backend>,
     /// The blocks the turn in progress has produced so far, in the order
@@ -530,6 +572,8 @@ impl Conversation {
             agent_session_id: None,
             permissions: Permissions::default(),
             approvals: Vec::new(),
+            questions: Vec::new(),
+            question_state: None,
             agent: None,
             blocks: None,
             reported_model: None,
@@ -1356,12 +1400,20 @@ impl Workspace {
                 conversation.approvals.push(request);
                 conversation.autoscroll_to_end();
             }
+            AgentEvent::Claude(ClaudeEvent::Question(request))
+            | AgentEvent::Pi(PiEvent::Question(request)) => {
+                conversation.questions.push(request);
+                Self::refresh_question_state(conversation, cx);
+                conversation.autoscroll_to_end();
+            }
             AgentEvent::Claude(ClaudeEvent::TurnDone)
             | AgentEvent::Pi(PiEvent::TurnDone)
             | AgentEvent::Antigravity(AntigravityEvent::TurnDone) => {
                 Self::finalize_blocks(conversation, &self.store);
                 conversation.blocks = None;
                 conversation.approvals.clear();
+                conversation.questions.clear();
+                conversation.question_state = None;
                 conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Failed(message))
@@ -1370,6 +1422,8 @@ impl Workspace {
                 Self::finalize_blocks(conversation, &self.store);
                 conversation.blocks = None;
                 conversation.approvals.clear();
+                conversation.questions.clear();
+                conversation.question_state = None;
                 let text = format!("⚠️ {message}");
                 conversation.messages.push(Message {
                     role: Role::Assistant,
@@ -2035,6 +2089,142 @@ impl Workspace {
             agent.answer(id, allow);
         }
         cx.notify();
+    }
+
+    /// Passes the user's answers to the pending question the card shows.
+    /// Does nothing while any of its questions is still unanswered.
+    fn answer_question(&mut self, selection: Selection, id: &str, cx: &mut Context<Self>) {
+        let Some(conversation) = self
+            .projects
+            .get_mut(selection.project)
+            .and_then(|project| project.conversations.get_mut(selection.conversation))
+        else {
+            return;
+        };
+        // Only the oldest pending question has a card and a draft.
+        if conversation.questions.first().map(|q| q.id.as_str()) != Some(id) {
+            return;
+        }
+        // The draft comes out of the conversation so its text fields can
+        // be read without a borrow of the conversation living on while the
+        // queue below is updated.
+        let request = conversation.questions[0].clone();
+        let draft = conversation.question_state.take();
+        let mut answers = Vec::with_capacity(request.questions.len());
+        let mut complete = draft.is_some();
+        if let Some(draft) = draft.as_ref() {
+            for index in 0..request.questions.len() {
+                let text = draft
+                    .fields
+                    .get(index)
+                    .map(|field| field.read(cx).value().trim().to_string())
+                    .unwrap_or_default();
+                let answer = if !text.is_empty() {
+                    text
+                } else {
+                    draft
+                        .picks
+                        .get(index)
+                        .map_or(String::new(), |picks| picks.join(", "))
+                };
+                if answer.is_empty() {
+                    complete = false;
+                    break;
+                }
+                answers.push(answer);
+            }
+        }
+        if !complete {
+            conversation.question_state = draft;
+            return;
+        }
+        conversation.questions.remove(0);
+        Self::refresh_question_state(conversation, cx);
+        if let Some(agent) = &conversation.agent {
+            agent.answer_question(id, answers);
+        }
+        cx.notify();
+    }
+
+    /// Passes the user's skip of the pending question the card shows; the
+    /// agent sees the skip as the question's answer.
+    fn skip_question(&mut self, selection: Selection, id: &str, cx: &mut Context<Self>) {
+        let Some(conversation) = self
+            .projects
+            .get_mut(selection.project)
+            .and_then(|project| project.conversations.get_mut(selection.conversation))
+        else {
+            return;
+        };
+        if conversation.questions.first().map(|q| q.id.as_str()) != Some(id) {
+            return;
+        }
+        conversation.questions.remove(0);
+        Self::refresh_question_state(conversation, cx);
+        if let Some(agent) = &conversation.agent {
+            agent.skip_question(id);
+        }
+        cx.notify();
+    }
+
+    /// Picks or unpicks one of a pending question's options; picking clears
+    /// the question's typed text, so the last action is the answer.
+    fn toggle_question_option(
+        &mut self,
+        selection: Selection,
+        id: &str,
+        question: usize,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self
+            .projects
+            .get_mut(selection.project)
+            .and_then(|project| project.conversations.get_mut(selection.conversation))
+        else {
+            return;
+        };
+        if conversation.questions.first().map(|q| q.id.as_str()) != Some(id) {
+            return;
+        }
+        let multi_select = conversation.questions[0].questions[question].multi_select;
+        let Some(draft) = conversation.question_state.as_mut() else {
+            return;
+        };
+        let Some(picks) = draft.picks.get_mut(question) else {
+            return;
+        };
+        match picks.iter().position(|picked| picked == &label) {
+            Some(position) => {
+                picks.remove(position);
+            }
+            None => {
+                if !multi_select {
+                    picks.clear();
+                }
+                picks.push(label);
+            }
+        }
+        if let Some(field) = draft.fields.get(question) {
+            field.update(cx, |field, cx| field.set_value(String::new(), cx));
+        }
+        cx.notify();
+    }
+
+    /// Rebuilds the answer draft for the oldest pending question: fresh
+    /// picks and one text field per question.
+    fn refresh_question_state(conversation: &mut Conversation, cx: &mut Context<Self>) {
+        conversation.question_state = conversation.questions.first().map(|request| QuestionState {
+            picks: vec![Vec::new(); request.questions.len()],
+            fields: request
+                .questions
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    cx.new(|cx| SearchField::with_id(format!("question-field-{index}"), cx))
+                })
+                .collect(),
+        });
     }
 
     /// Opens or closes the model picker modal when the prompt's selector
@@ -3398,16 +3588,20 @@ impl Workspace {
                                     .truncate()
                                     .child(conversation.title.clone()),
                             )
-                            .when(!conversation.approvals.is_empty(), |this| {
-                                // Waiting on the user's approval.
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(rgb(0xf9e2af)),
-                                )
-                            })
+                            .when(
+                                !conversation.approvals.is_empty()
+                                    || !conversation.questions.is_empty(),
+                                |this| {
+                                    // Waiting on the user's approval or answer.
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(0xf9e2af)),
+                                    )
+                                },
+                            )
                             .when(in_worktree, |this| {
                                 this.child(
                                     div()
@@ -3892,6 +4086,188 @@ impl Workspace {
 
     /// The oldest tool call waiting on the user, with its verdict buttons,
     /// pinned above the prompt so it stays in view.
+    /// The card for the question the agent waits on: each question with
+    /// the options the agent offered and a free-text field, plus the send
+    /// and skip controls. Enter in the card submits the answer.
+    fn render_question(
+        selection: Selection,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let request = conversation.questions.first()?;
+        let draft = conversation.question_state.as_ref()?;
+        let waiting = conversation.questions.len();
+        let id = request.id.clone();
+
+        // The send control lights up once every question has an answer.
+        let ready = (0..request.questions.len()).all(|index| {
+            let typed = draft
+                .fields
+                .get(index)
+                .is_some_and(|field| !field.read(cx).value().trim().is_empty());
+            let picked = draft
+                .picks
+                .get(index)
+                .is_some_and(|picks| !picks.is_empty());
+            typed || picked
+        });
+
+        let submit_id = id.clone();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .mb_3()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0x89b4fa))
+            .bg(rgb(0x181825))
+            .text_sm()
+            .key_context(QUESTION_KEY_CONTEXT)
+            .on_action(cx.listener(move |this, _: &SubmitQuestion, _, cx| {
+                this.answer_question(selection, &submit_id, cx);
+            }));
+        card = card.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("{} is asking", conversation.agent_kind.label())),
+                )
+                .when(waiting > 1, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(0x6c7086))
+                            .child(format!("1 of {waiting}")),
+                    )
+                }),
+        );
+
+        for (index, question) in request.questions.iter().enumerate() {
+            let mut row = div().flex().flex_col().gap_1p5();
+            row = row.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_1p5()
+                    .when(!question.header.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(0x89b4fa))
+                                .child(question.header.clone()),
+                        )
+                    })
+                    .child(div().flex_1().min_w_0().child(question.question.clone())),
+            );
+            if !question.options.is_empty() {
+                let mut options = div().flex().flex_wrap().gap_1p5();
+                for option in &question.options {
+                    let picked = draft
+                        .picks
+                        .get(index)
+                        .is_some_and(|picks| picks.iter().any(|pick| pick == &option.label));
+                    let option_id = format!("question-option-{index}-{}", option.label);
+                    let mut button = div()
+                        .id(option_id)
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().child(option.label.clone()));
+                    if let Some(description) = &option.description {
+                        button = button.child(
+                            div()
+                                .text_xs()
+                                .when(!picked, |this| this.text_color(rgb(0x6c7086)))
+                                .child(description.clone()),
+                        );
+                    }
+                    let label = option.label.clone();
+                    let request_id = id.clone();
+                    button = button
+                        .when(picked, |this| {
+                            this.bg(rgb(0x89b4fa)).text_color(rgb(0x11111b))
+                        })
+                        .when(!picked, |this| {
+                            this.bg(rgb(0x313244))
+                                .hover(|style| style.bg(rgb(0x45475a)))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_question_option(
+                                selection,
+                                &request_id,
+                                index,
+                                label.clone(),
+                                cx,
+                            );
+                        }));
+                    options = options.child(button);
+                }
+                row = row.child(options);
+            }
+            if let Some(field) = draft.fields.get(index) {
+                row = row.child(field.clone());
+            }
+            card = card.child(row);
+        }
+
+        let skip_id = id.clone();
+        let send_id = id;
+        card = card.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    div()
+                        .id("question-skip")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(0x313244))
+                        .hover(|style| style.bg(rgb(0x45475a)))
+                        .child("Skip")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.skip_question(selection, &skip_id, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("question-answer")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(ready, |this| {
+                            this.bg(rgb(0xa6e3a1))
+                                .text_color(rgb(0x1e1e2e))
+                                .hover(|style| style.bg(rgb(0x94e2d5)))
+                        })
+                        .when(!ready, |this| {
+                            this.bg(rgb(0x313244)).text_color(rgb(0x6c7086))
+                        })
+                        .child("Answer")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.answer_question(selection, &send_id, cx);
+                        })),
+                ),
+        );
+        Some(card.into_any_element())
+    }
+
     fn render_approval(
         selection: Selection,
         conversation: &Conversation,
@@ -4353,6 +4729,7 @@ impl Render for Workspace {
                     )
                 } else {
                     // With history: the conversation scrolls, the prompt stays pinned below.
+                    let question = Self::render_question(selection, conversation, cx);
                     let approval = Self::render_approval(selection, conversation, cx);
                     main.child(Self::render_conversation(conversation, &mut text_ctx, cx))
                         .child(
@@ -4361,6 +4738,7 @@ impl Render for Workspace {
                                     .mx_auto()
                                     .w_full()
                                     .max_w(px(CONTENT_MAX_WIDTH))
+                                    .children(question)
                                     .children(approval)
                                     .child(self.render_prompt_with_mentions(prompt, cx)),
                             ),
