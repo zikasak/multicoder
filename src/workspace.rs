@@ -41,6 +41,10 @@ const PROMPT_MAX_HEIGHT_ALONE: f32 = 0.7;
 const PROMPT_MAX_HEIGHT_WITH_CONVERSATION: f32 = 0.4;
 /// Sidebar titles taken from the first message are cut to this many characters.
 const TITLE_MAX_CHARS: usize = 60;
+/// Tool blocks show a slice of the call and of what came back — tool
+/// output can be whole files — cut here, in characters.
+const TOOL_DETAIL_MAX_CHARS: usize = 200;
+const TOOL_RESULT_MAX_CHARS: usize = 600;
 const WORKTREE_GLYPH: &str = "⑂";
 /// How close to the bottom, in pixels, the conversation must be for
 /// streamed content to keep pulling it down. Scroll offsets round to two
@@ -99,6 +103,9 @@ struct Message {
 struct StreamBlock {
     kind: BlockKind,
     text: String,
+    /// Tool blocks only: the backend's id for the call, so its result
+    /// finds this block; cleared once the result lands.
+    tool_id: Option<String>,
 }
 
 /// Which coding agent drives a conversation.
@@ -517,9 +524,10 @@ impl Conversation {
     }
 
     /// Folds one streamed piece into the turn in progress: a delta of
-    /// the kind just seen grows the last block, and anything else — and
-    /// every tool call — starts a new one, so the blocks keep the order
-    /// the agent produced them in.
+    /// the kind just seen grows the last block, and anything else starts
+    /// a new one, so the blocks keep the order the agent produced them
+    /// in. Tool calls bypass this — [`Self::push_tool`] opens those — and
+    /// the guard keeps them from merging if that ever changes.
     fn push_stream(&mut self, kind: BlockKind, text: &str) {
         if text.is_empty() {
             return;
@@ -535,6 +543,7 @@ impl Conversation {
             blocks.push(StreamBlock {
                 kind,
                 text: text.to_string(),
+                tool_id: None,
             });
         }
     }
@@ -554,6 +563,56 @@ impl Conversation {
         if self.at_end() {
             self.scroll_handle.scroll_to_bottom();
         }
+    }
+
+    /// Opens a tool call block: the tool's name with a readable summary of
+    /// the call beneath it, cut to what a block shows, and the call's id so
+    /// its result finds the block when it lands.
+    fn push_tool(&mut self, id: String, name: String, detail: String) {
+        let blocks = self.blocks.get_or_insert_with(Vec::new);
+        let mut text = name;
+        if !detail.is_empty() {
+            text.push('\n');
+            text.push_str(&clip_text(&detail, TOOL_DETAIL_MAX_CHARS));
+        }
+        blocks.push(StreamBlock {
+            kind: BlockKind::Tool,
+            text,
+            tool_id: Some(id),
+        });
+    }
+
+    /// Appends a tool call's result to the block its id names — the last
+    /// one still waiting, so parallel calls stay matched — cut to what a
+    /// block shows. Results for calls the conversation no longer shows
+    /// land nowhere.
+    fn apply_tool_result(&mut self, id: String, result: String, is_error: bool) {
+        let Some(blocks) = self.blocks.as_mut() else {
+            return;
+        };
+        let Some(block) = blocks
+            .iter_mut()
+            .rev()
+            .find(|block| block.tool_id.as_deref() == Some(id.as_str()))
+        else {
+            return;
+        };
+        block.tool_id = None;
+        let result = clip_text(&result, TOOL_RESULT_MAX_CHARS);
+        let line = if is_error {
+            if result.trim().is_empty() {
+                "⚠ failed".to_string()
+            } else {
+                format!("⚠ {result}")
+            }
+        } else {
+            result
+        };
+        if line.trim().is_empty() {
+            return;
+        }
+        block.text.push('\n');
+        block.text.push_str(&line);
     }
 
     /// The folder the conversation's agent works in.
@@ -600,6 +659,16 @@ fn title_from(text: &str) -> SharedString {
         format!("{}…", cut.trim_end()).into()
     } else {
         line.to_string().into()
+    }
+}
+
+/// Cuts text to at most `max` characters, marking the cut.
+fn clip_text(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        let cut: String = text.chars().take(max).collect();
+        format!("{cut}…")
+    } else {
+        text.to_string()
     }
 }
 
@@ -1183,8 +1252,14 @@ impl Workspace {
                 conversation.push_stream(BlockKind::Thinking, &text);
                 conversation.autoscroll_to_end();
             }
-            AgentEvent::Claude(ClaudeEvent::Tool(name)) | AgentEvent::Pi(PiEvent::Tool(name)) => {
-                conversation.push_stream(BlockKind::Tool, &name);
+            AgentEvent::Claude(ClaudeEvent::Tool { id, name, detail })
+            | AgentEvent::Pi(PiEvent::Tool { id, name, detail }) => {
+                conversation.push_tool(id, name, detail);
+                conversation.autoscroll_to_end();
+            }
+            AgentEvent::Claude(ClaudeEvent::ToolResult { id, text, is_error })
+            | AgentEvent::Pi(PiEvent::ToolResult { id, text, is_error }) => {
+                conversation.apply_tool_result(id, text, is_error);
                 conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Model(model)) => {
@@ -3384,13 +3459,20 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A tool call the agent made: a muted line sitting between the
-    /// blocks around it, in the order they were produced.
-    fn render_tool(name: &str) -> AnyElement {
+    /// A tool call the agent made: a muted block sitting between the
+    /// blocks around it, in the order they were produced — the tool's
+    /// name, the call it made, and once the call landed what came back.
+    fn render_tool(text: &str) -> AnyElement {
+        let mut lines = text.lines();
+        let name = lines.next().unwrap_or_default();
         div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
             .text_sm()
             .text_color(rgb(0x6c7086))
             .child(format!("🔧 {name}"))
+            .children(lines.map(|line| div().child(line.to_string())))
             .into_any_element()
     }
 

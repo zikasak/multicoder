@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent};
+use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent, ToolResultContent};
 use claude_codes::{
     AsyncClient, ClaudeCliBuilder, ClaudeInput, ClaudeModel, ClaudeOutput, ControlRequest,
     ControlRequestPayload, ControlResponse, ControlResponsePayload, EffortLevel, InitializeRequest,
@@ -51,10 +51,22 @@ pub enum ClaudeEvent {
     Delta(String),
     /// Incremental thinking text for the turn in progress.
     Thinking(String),
-    /// The agent invoked a tool; the string names the tool. Tool calls
-    /// arrive where they happen in the turn, so blocks of any kind keep
-    /// the order the agent produced them in.
-    Tool(String),
+    /// The agent invoked a tool: its id, the tool's name, and a readable
+    /// summary of the call's input. Tool calls arrive where they happen in
+    /// the turn, so blocks of any kind keep the order the agent produced
+    /// them in.
+    Tool {
+        id: String,
+        name: String,
+        detail: String,
+    },
+    /// The result of a tool call, by the call's id; a failed call marks
+    /// `is_error`.
+    ToolResult {
+        id: String,
+        text: String,
+        is_error: bool,
+    },
     /// The model the CLI is really running, as its first response names
     /// it: the selected alias resolved to a concrete model.
     Model(String),
@@ -457,11 +469,13 @@ async fn initialize(client: &mut AsyncClient) -> Result<(), String> {
 /// Streams one turn's replies until the CLI's `result` frame. Returns whether
 /// the session is still healthy afterwards.
 ///
-/// Text and thinking arrive token by token as `stream_event` deltas. The
-/// complete `assistant` frames that duplicate them — and carry subagent
-/// narration, which doesn't stream — are skipped, so the live deltas are the
-/// only source. Tool calls arrive as [`ClaudeEvent::Tool`] where their
-/// content block starts.
+/// Text and thinking arrive token by token as `stream_event` deltas, and the
+/// complete `assistant` frames that duplicate them are skipped — but a tool
+/// call's frame is its source: it carries the call's full input, where the
+/// stream events start the block with an empty one, and it arrives where the
+/// call happens in the turn, so calls keep the order the agent produced them
+/// in. Results arrive as [`ClaudeEvent::ToolResult`] where the CLI echoes
+/// them back as user messages.
 async fn run_turn(
     client: &mut AsyncClient,
     session_uuid: Uuid,
@@ -493,14 +507,6 @@ async fn run_turn(
                     StreamEvent::MessageStart(start) => {
                         if let Some(model) = &start.message.model {
                             let _ = events.send(ClaudeEvent::Model(model.clone()));
-                        }
-                    }
-                    StreamEvent::ContentBlockStart(start) => {
-                        // A tool call's block starts where it happens in
-                        // the turn, so it lands between the thinking and
-                        // text around it.
-                        if let ContentBlock::ToolUse(tool) = &start.content_block {
-                            let _ = events.send(ClaudeEvent::Tool(tool.name.clone()));
                         }
                     }
                     StreamEvent::ContentBlockDelta(delta) => match &delta.delta {
@@ -563,6 +569,38 @@ async fn run_turn(
                     return false;
                 }
             }
+            Ok(ClaudeOutput::Assistant(message)) => {
+                // A subagent's calls are its own work and stay out of the
+                // conversation's stream.
+                if message.parent_tool_use_id.is_some() {
+                    continue;
+                }
+                for block in &message.message.content {
+                    if let ContentBlock::ToolUse(tool) = block {
+                        let _ = events.send(ClaudeEvent::Tool {
+                            id: tool.id.clone(),
+                            name: tool.name.clone(),
+                            detail: permissions::describe_input(&tool.input),
+                        });
+                    }
+                }
+            }
+            Ok(ClaudeOutput::User(message)) => {
+                // The CLI echoes tool results back as user messages; a
+                // subagent's stay out of this conversation's stream.
+                if message.parent_tool_use_id.is_some() {
+                    continue;
+                }
+                for block in &message.message.content {
+                    if let ContentBlock::ToolResult(result) = block {
+                        let _ = events.send(ClaudeEvent::ToolResult {
+                            id: result.tool_use_id.clone(),
+                            text: tool_result_text(&result.content),
+                            is_error: result.is_error.unwrap_or(false),
+                        });
+                    }
+                }
+            }
             Ok(ClaudeOutput::Result(_)) => {
                 let _ = events.send(ClaudeEvent::TurnDone);
                 return true;
@@ -586,6 +624,23 @@ async fn run_turn(
                 return false;
             }
         }
+    }
+}
+
+/// A tool result's content as text: the text as it is, structured parts
+/// joined, and nothing for an empty result.
+fn tool_result_text(content: &Option<ToolResultContent>) -> String {
+    match content {
+        Some(ToolResultContent::Text(text)) => text.clone(),
+        Some(ToolResultContent::Structured(parts)) => parts
+            .iter()
+            .map(|part| match part.get("text").and_then(Value::as_str) {
+                Some(text) => text.to_string(),
+                None => part.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => String::new(),
     }
 }
 
@@ -690,7 +745,8 @@ mod tests {
                     ClaudeEvent::Failed(err) => panic!("session failed: {err}"),
                     ClaudeEvent::TurnStart
                     | ClaudeEvent::Thinking(_)
-                    | ClaudeEvent::Tool(_)
+                    | ClaudeEvent::Tool { .. }
+                    | ClaudeEvent::ToolResult { .. }
                     | ClaudeEvent::Model(_) => {}
                     ClaudeEvent::Approval(request) => {
                         session.answer(&request.id, allow);
