@@ -37,7 +37,7 @@ const DB_FILE: &str = ".multicoder/multicoder.db";
 
 /// The schema version this build writes. Bump it, and add a migration step
 /// to [`migrate`], whenever the tables below change.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// The schema as of [`SCHEMA_VERSION`]. Conversation and project order is
 /// derived, not stored: conversations sort by `updated_at` (bumped whenever
@@ -144,6 +144,15 @@ const SCHEMA_V9: &str = "
 ALTER TABLE defaults ADD COLUMN branch_prefix TEXT NOT NULL DEFAULT 'multiCoder';
 ";
 
+/// Schema version 10: the Antigravity model a conversation or the defaults
+/// run, named by the slug its session reports. `NULL` for everything
+/// written before the column existed, and for conversations on other
+/// agents.
+const SCHEMA_V10: &str = "
+ALTER TABLE conversations ADD COLUMN agy_model TEXT;
+ALTER TABLE defaults ADD COLUMN agy_model TEXT;
+";
+
 /// Which agent a stored conversation runs, and how. Mirrors the workspace's
 /// `AgentModel`; the strings are the crate's own model aliases, so an alias
 /// that resolves to a newer model in a later CLI keeps working.
@@ -158,6 +167,10 @@ pub enum StoredAgent {
         model: String,
         thinking: ThinkingEffort,
     },
+    Antigravity {
+        model: String,
+        thinking: ThinkingEffort,
+    },
 }
 
 impl StoredAgent {
@@ -165,12 +178,15 @@ impl StoredAgent {
         match self {
             Self::Claude { .. } => "claude",
             Self::Pi { .. } => "pi",
+            Self::Antigravity { .. } => "agy",
         }
     }
 
     fn thinking(&self) -> ThinkingEffort {
         match self {
-            Self::Claude { thinking, .. } | Self::Pi { thinking, .. } => *thinking,
+            Self::Claude { thinking, .. }
+            | Self::Pi { thinking, .. }
+            | Self::Antigravity { thinking, .. } => *thinking,
         }
     }
 }
@@ -413,7 +429,7 @@ impl Store {
         let mut conversation_rows = conn
             .prepare(
                 "SELECT id, project_id, title, agent_kind, claude_model, pi_provider, \
-                 pi_model, thinking, worktree_path, worktree_branch, worktree_source, \
+                 pi_model, agy_model, thinking, worktree_path, worktree_branch, worktree_source, \
                  agent_session_id, permissions \
                  FROM conversations WHERE project_id = ?1 \
                  ORDER BY updated_at DESC, id DESC",
@@ -425,11 +441,16 @@ impl Store {
                     let claude_model: Option<String> = row.get("claude_model")?;
                     let pi_provider: Option<String> = row.get("pi_provider")?;
                     let pi_model: Option<String> = row.get("pi_model")?;
+                    let agy_model: Option<String> = row.get("agy_model")?;
                     let thinking = thinking_from_str(&row.get::<_, String>("thinking")?);
                     let agent = match row.get::<_, String>("agent_kind")?.as_str() {
                         "pi" => StoredAgent::Pi {
                             provider: pi_provider.unwrap_or_default(),
                             model: pi_model.unwrap_or_default(),
+                            thinking,
+                        },
+                        "agy" => StoredAgent::Antigravity {
+                            model: agy_model.unwrap_or_default(),
                             thinking,
                         },
                         _ => StoredAgent::Claude {
@@ -562,17 +583,20 @@ impl Store {
         agent: &StoredAgent,
     ) -> Option<i64> {
         let conn = self.conn.as_ref()?;
-        let (claude_model, pi_provider, pi_model) = match agent {
-            StoredAgent::Claude { model, .. } => (Some(model.cli_arg().to_string()), None, None),
+        let (claude_model, pi_provider, pi_model, agy_model) = match agent {
+            StoredAgent::Claude { model, .. } => {
+                (Some(model.cli_arg().to_string()), None, None, None)
+            }
             StoredAgent::Pi {
                 provider, model, ..
-            } => (None, Some(provider.clone()), Some(model.clone())),
+            } => (None, Some(provider.clone()), Some(model.clone()), None),
+            StoredAgent::Antigravity { model, .. } => (None, None, None, Some(model.clone())),
         };
         let result = conn.execute(
             "INSERT INTO conversations \
-             (project_id, title, agent_kind, claude_model, pi_provider, pi_model, \
+             (project_id, title, agent_kind, claude_model, pi_provider, pi_model, agy_model, \
               thinking, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 project_id,
                 title,
@@ -580,6 +604,7 @@ impl Store {
                 claude_model,
                 pi_provider,
                 pi_model,
+                agy_model,
                 thinking_to_str(agent.thinking()),
                 now_millis(),
             ],
@@ -599,22 +624,26 @@ impl Store {
         let Some(conn) = self.conn.as_ref() else {
             return;
         };
-        let (claude_model, pi_provider, pi_model) = match agent {
-            StoredAgent::Claude { model, .. } => (Some(model.cli_arg().to_string()), None, None),
+        let (claude_model, pi_provider, pi_model, agy_model) = match agent {
+            StoredAgent::Claude { model, .. } => {
+                (Some(model.cli_arg().to_string()), None, None, None)
+            }
             StoredAgent::Pi {
                 provider, model, ..
-            } => (None, Some(provider.clone()), Some(model.clone())),
+            } => (None, Some(provider.clone()), Some(model.clone()), None),
+            StoredAgent::Antigravity { model, .. } => (None, None, None, Some(model.clone())),
         };
         let result = conn.execute(
             "UPDATE conversations \
              SET agent_kind = ?1, claude_model = ?2, pi_provider = ?3, pi_model = ?4, \
-                 thinking = ?5 \
-             WHERE id = ?6",
+                 agy_model = ?5, thinking = ?6 \
+             WHERE id = ?7",
             params![
                 agent.agent_kind(),
                 claude_model,
                 pi_provider,
                 pi_model,
+                agy_model,
                 thinking_to_str(agent.thinking()),
                 id,
             ],
@@ -714,18 +743,23 @@ impl Store {
             return StoredDefaults::default();
         };
         let result = conn.query_row(
-            "SELECT agent_kind, claude_model, pi_provider, pi_model, thinking, \
+            "SELECT agent_kind, claude_model, pi_provider, pi_model, agy_model, thinking, \
              permissions, worktree, branch_prefix FROM defaults WHERE id = 1",
             [],
             |row| {
                 let claude_model: Option<String> = row.get("claude_model")?;
                 let pi_provider: Option<String> = row.get("pi_provider")?;
                 let pi_model: Option<String> = row.get("pi_model")?;
+                let agy_model: Option<String> = row.get("agy_model")?;
                 let thinking = thinking_from_str(&row.get::<_, String>("thinking")?);
                 let agent = match row.get::<_, String>("agent_kind")?.as_str() {
                     "pi" => StoredAgent::Pi {
                         provider: pi_provider.unwrap_or_default(),
                         model: pi_model.unwrap_or_default(),
+                        thinking,
+                    },
+                    "agy" => StoredAgent::Antigravity {
+                        model: agy_model.unwrap_or_default(),
                         thinking,
                     },
                     _ => StoredAgent::Claude {
@@ -761,22 +795,26 @@ impl Store {
         let Some(conn) = self.conn.as_ref() else {
             return;
         };
-        let (claude_model, pi_provider, pi_model) = match &defaults.agent {
-            StoredAgent::Claude { model, .. } => (Some(model.cli_arg().to_string()), None, None),
+        let (claude_model, pi_provider, pi_model, agy_model) = match &defaults.agent {
+            StoredAgent::Claude { model, .. } => {
+                (Some(model.cli_arg().to_string()), None, None, None)
+            }
             StoredAgent::Pi {
                 provider, model, ..
-            } => (None, Some(provider.clone()), Some(model.clone())),
+            } => (None, Some(provider.clone()), Some(model.clone()), None),
+            StoredAgent::Antigravity { model, .. } => (None, None, None, Some(model.clone())),
         };
         let result = conn.execute(
             "INSERT INTO defaults \
-             (id, agent_kind, claude_model, pi_provider, pi_model, thinking, \
+             (id, agent_kind, claude_model, pi_provider, pi_model, agy_model, thinking, \
               permissions, worktree, branch_prefix) \
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
              ON CONFLICT(id) DO UPDATE SET \
                  agent_kind = excluded.agent_kind, \
                  claude_model = excluded.claude_model, \
                  pi_provider = excluded.pi_provider, \
                  pi_model = excluded.pi_model, \
+                 agy_model = excluded.agy_model, \
                  thinking = excluded.thinking, \
                  permissions = excluded.permissions, \
                  worktree = excluded.worktree, \
@@ -786,6 +824,7 @@ impl Store {
                 claude_model,
                 pi_provider,
                 pi_model,
+                agy_model,
                 thinking_to_str(defaults.agent.thinking()),
                 defaults.permissions.as_str(),
                 i64::from(defaults.worktree),
@@ -879,6 +918,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     if version < 9 {
         conn.execute_batch(SCHEMA_V9)?;
+    }
+    if version < 10 {
+        conn.execute_batch(SCHEMA_V10)?;
     }
     if version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;

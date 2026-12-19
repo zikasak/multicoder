@@ -1,3 +1,4 @@
+mod antigravity;
 mod claude;
 mod git;
 mod markdown;

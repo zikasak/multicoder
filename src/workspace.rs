@@ -15,6 +15,7 @@ use gpui::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::antigravity::{self, AntigravityEvent, AntigravityModel, AntigravitySession};
 use crate::claude::{ClaudeEvent, ClaudeSession};
 use crate::git;
 use crate::markdown;
@@ -115,6 +116,8 @@ enum AgentKind {
     Claude,
     /// The pi coding agent, through `pi-codes`.
     Pi,
+    /// Google Antigravity, through its `agy acp` Agent Client Protocol.
+    Antigravity,
 }
 
 impl AgentKind {
@@ -122,6 +125,7 @@ impl AgentKind {
         match self {
             Self::Claude => "Claude",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -140,6 +144,11 @@ pub(crate) enum AgentModel {
         model: SharedString,
         thinking: ThinkingEffort,
     },
+    /// An Antigravity model, named by the slug its session reports.
+    Antigravity {
+        model: SharedString,
+        thinking: ThinkingEffort,
+    },
 }
 
 impl AgentModel {
@@ -147,14 +156,16 @@ impl AgentModel {
     fn label(&self) -> SharedString {
         match self {
             Self::Claude { model, .. } => model.display_name().into(),
-            Self::Pi { model, .. } => model.clone(),
+            Self::Pi { model, .. } | Self::Antigravity { model, .. } => model.clone(),
         }
     }
 
     /// The thinking effort this model runs with.
     pub(crate) fn thinking(&self) -> ThinkingEffort {
         match self {
-            Self::Claude { thinking, .. } | Self::Pi { thinking, .. } => *thinking,
+            Self::Claude { thinking, .. }
+            | Self::Pi { thinking, .. }
+            | Self::Antigravity { thinking, .. } => *thinking,
         }
     }
 
@@ -163,6 +174,7 @@ impl AgentModel {
         match self {
             Self::Claude { .. } => AgentKind::Claude,
             Self::Pi { .. } => AgentKind::Pi,
+            Self::Antigravity { .. } => AgentKind::Antigravity,
         }
     }
 
@@ -177,6 +189,10 @@ impl AgentModel {
                 provider, model, ..
             } => Self::Pi {
                 provider: provider.clone(),
+                model: model.clone(),
+                thinking,
+            },
+            Self::Antigravity { model, .. } => Self::Antigravity {
                 model: model.clone(),
                 thinking,
             },
@@ -196,6 +212,9 @@ fn selector_info(model: &AgentModel) -> (SharedString, SharedString, ThinkingEff
             model,
             thinking,
         } => (provider.clone(), model.clone(), *thinking),
+        AgentModel::Antigravity { model, thinking } => {
+            ("Antigravity".into(), model.clone(), *thinking)
+        }
     }
 }
 
@@ -222,6 +241,17 @@ fn pi_thinking_level(thinking: ThinkingEffort) -> &'static str {
     }
 }
 
+/// The Antigravity thinking level for a thinking effort. Antigravity
+/// offers no `off` — its lowest level is `low`, which `Off` runs at.
+fn agy_thinking_level(thinking: ThinkingEffort) -> &'static str {
+    match thinking {
+        ThinkingEffort::Off | ThinkingEffort::Low => "low",
+        ThinkingEffort::Medium => "medium",
+        ThinkingEffort::High => "high",
+        ThinkingEffort::ExtraHigh => "xhigh",
+    }
+}
+
 /// The state of pi's model catalog while the model picker fills.
 #[derive(Clone)]
 pub(crate) enum PiModelsState {
@@ -231,22 +261,33 @@ pub(crate) enum PiModelsState {
     Failed(String),
 }
 
+/// The state of Antigravity's model catalog while the model picker fills.
+#[derive(Clone)]
+pub(crate) enum AntigravityModelsState {
+    NotLoaded,
+    Loading,
+    Loaded(Vec<AntigravityModel>),
+    Failed(String),
+}
+
 /// A conversation's running agent session, whichever backend drives it.
 /// Cheap to clone: the payload is a channel sender.
 #[derive(Clone)]
 enum Backend {
     Claude(ClaudeSession),
     Pi(PiSession),
+    Antigravity(AntigravitySession),
 }
 
 impl Backend {
     /// Matches streamed events back to the conversation that owns them.
-    /// Claude and pi sessions number independently, so events are matched
+    /// Each backend's sessions number independently, so events are matched
     /// on kind as well as id.
     fn id(&self) -> usize {
         match self {
             Self::Claude(session) => session.id,
             Self::Pi(session) => session.id,
+            Self::Antigravity(session) => session.id,
         }
     }
 
@@ -255,6 +296,7 @@ impl Backend {
         match self {
             Self::Claude(_) => AgentKind::Claude,
             Self::Pi(_) => AgentKind::Pi,
+            Self::Antigravity(_) => AgentKind::Antigravity,
         }
     }
 
@@ -263,6 +305,7 @@ impl Backend {
         match self {
             Self::Claude(session) => session.send(text),
             Self::Pi(session) => session.send(text),
+            Self::Antigravity(session) => session.send(text),
         }
     }
 
@@ -271,6 +314,7 @@ impl Backend {
         match self {
             Self::Claude(session) => session.set_permissions(permissions),
             Self::Pi(session) => session.set_permissions(permissions),
+            Self::Antigravity(session) => session.set_permissions(permissions),
         }
     }
 
@@ -279,6 +323,7 @@ impl Backend {
         match self {
             Self::Claude(session) => session.answer(id, allow),
             Self::Pi(session) => session.answer(id, allow),
+            Self::Antigravity(session) => session.answer(id, allow),
         }
     }
 }
@@ -287,6 +332,7 @@ impl Backend {
 enum AgentStream {
     Claude(mpsc::UnboundedReceiver<ClaudeEvent>),
     Pi(mpsc::UnboundedReceiver<PiEvent>),
+    Antigravity(mpsc::UnboundedReceiver<AntigravityEvent>),
 }
 
 impl AgentStream {
@@ -295,14 +341,16 @@ impl AgentStream {
         match self {
             Self::Claude(events) => events.recv().await.map(AgentEvent::Claude),
             Self::Pi(events) => events.recv().await.map(AgentEvent::Pi),
+            Self::Antigravity(events) => events.recv().await.map(AgentEvent::Antigravity),
         }
     }
 }
 
-/// An agent event from either backend, folded into the conversation.
+/// An agent event from any backend, folded into the conversation.
 enum AgentEvent {
     Claude(ClaudeEvent),
     Pi(PiEvent),
+    Antigravity(AntigravityEvent),
 }
 
 /// Where a conversation's agent works.
@@ -789,6 +837,8 @@ struct ModalChoice {
     claude: Option<ClaudeModel>,
     /// The pi provider id, model id, and whether the model reasons.
     pi: Option<(SharedString, SharedString, bool)>,
+    /// The Antigravity model slug, when the row is an Antigravity model.
+    agy: Option<SharedString>,
     row: ModalModelRow,
 }
 
@@ -832,6 +882,10 @@ pub(crate) fn stored_agent(model: &AgentModel) -> StoredAgent {
             model: model.to_string(),
             thinking: *thinking,
         },
+        AgentModel::Antigravity { model, thinking } => StoredAgent::Antigravity {
+            model: model.to_string(),
+            thinking: *thinking,
+        },
     }
 }
 
@@ -845,6 +899,10 @@ pub(crate) fn agent_model_from_stored(stored: StoredAgent) -> AgentModel {
             thinking,
         } => AgentModel::Pi {
             provider: provider.into(),
+            model: model.into(),
+            thinking,
+        },
+        StoredAgent::Antigravity { model, thinking } => AgentModel::Antigravity {
             model: model.into(),
             thinking,
         },
@@ -879,6 +937,8 @@ pub struct Workspace {
     worktree_menu: WorktreeMenu,
     /// pi's model catalog, filled lazily when a conversation picks pi.
     pi_models: PiModelsState,
+    /// Antigravity's model catalog, filled lazily the same way.
+    agy_models: AntigravityModelsState,
     /// What the sidebar footer's update control is doing or showing.
     update: UpdateState,
     /// Whether this build can update itself at all; a `cargo run` build
@@ -936,6 +996,7 @@ impl Workspace {
             selected,
             worktree_menu: WorktreeMenu::Closed,
             pi_models: PiModelsState::NotLoaded,
+            agy_models: AntigravityModelsState::NotLoaded,
             update: UpdateState::Idle,
             can_update: updater::install_target().is_some(),
             modal_open: false,
@@ -1158,15 +1219,25 @@ impl Workspace {
             // id, so a conversation continues where it left off after a
             // restart: a stored id resumes that session, and a fresh
             // conversation gets a new id recorded for its later restarts.
-            let (session_id, resume) = conversation
-                .agent_session_id
-                .as_deref()
-                .and_then(|id| Uuid::parse_str(id).ok().map(|id| (id, true)))
-                .unwrap_or_else(|| (Uuid::new_v4(), false));
-            let session_id_text = session_id.to_string();
-            conversation.agent_session_id = Some(session_id_text.clone());
-            self.store
-                .set_conversation_agent_session(conversation.db_id, &session_id_text);
+            // Antigravity is the exception — it assigns its own session id,
+            // so nothing is pinned here: a stored id is what its start
+            // resumes, and the new one arrives through its event stream to
+            // be stored.
+            let (session_id, resume) = match conversation.agent_kind {
+                AgentKind::Antigravity => (Uuid::new_v4(), conversation.agent_session_id.is_some()),
+                _ => {
+                    let (session_id, resume) = conversation
+                        .agent_session_id
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok().map(|id| (id, true)))
+                        .unwrap_or_else(|| (Uuid::new_v4(), false));
+                    let session_id_text = session_id.to_string();
+                    conversation.agent_session_id = Some(session_id_text.clone());
+                    self.store
+                        .set_conversation_agent_session(conversation.db_id, &session_id_text);
+                    (session_id, resume)
+                }
+            };
             let (started, rx) =
                 Self::start_agent(&mut conversation, &project.path, session_id, resume);
             backend = Some(started);
@@ -1219,11 +1290,12 @@ impl Workspace {
     }
 
     fn apply_agent_event(&mut self, session_id: usize, event: AgentEvent, cx: &mut Context<Self>) {
-        // Claude and pi sessions number independently, so the event's
+        // Each backend's sessions number independently, so the event's
         // backend disambiguates the conversation that owns it.
         let kind = match &event {
             AgentEvent::Claude(_) => AgentKind::Claude,
             AgentEvent::Pi(_) => AgentKind::Pi,
+            AgentEvent::Antigravity(_) => AgentKind::Antigravity,
         };
         let Some(conversation) = self
             .projects
@@ -1239,11 +1311,15 @@ impl Workspace {
             return;
         };
         match event {
-            AgentEvent::Claude(ClaudeEvent::TurnStart) | AgentEvent::Pi(PiEvent::TurnStart) => {
+            AgentEvent::Claude(ClaudeEvent::TurnStart)
+            | AgentEvent::Pi(PiEvent::TurnStart)
+            | AgentEvent::Antigravity(AntigravityEvent::TurnStart) => {
                 Self::finalize_blocks(conversation, &self.store);
                 conversation.blocks = Some(Vec::new());
             }
-            AgentEvent::Claude(ClaudeEvent::Delta(text)) | AgentEvent::Pi(PiEvent::Delta(text)) => {
+            AgentEvent::Claude(ClaudeEvent::Delta(text))
+            | AgentEvent::Pi(PiEvent::Delta(text))
+            | AgentEvent::Antigravity(AntigravityEvent::Delta(text)) => {
                 conversation.push_stream(BlockKind::Text, &text);
                 conversation.autoscroll_to_end();
             }
@@ -1253,31 +1329,44 @@ impl Workspace {
                 conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Tool { id, name, detail })
-            | AgentEvent::Pi(PiEvent::Tool { id, name, detail }) => {
+            | AgentEvent::Pi(PiEvent::Tool { id, name, detail })
+            | AgentEvent::Antigravity(AntigravityEvent::Tool { id, name, detail }) => {
                 conversation.push_tool(id, name, detail);
                 conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::ToolResult { id, text, is_error })
-            | AgentEvent::Pi(PiEvent::ToolResult { id, text, is_error }) => {
+            | AgentEvent::Pi(PiEvent::ToolResult { id, text, is_error })
+            | AgentEvent::Antigravity(AntigravityEvent::ToolResult { id, text, is_error }) => {
                 conversation.apply_tool_result(id, text, is_error);
                 conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Model(model)) => {
                 conversation.reported_model = Some(model.into());
             }
+            // Antigravity assigns its own session id; store it so a later
+            // start resumes the conversation's own history.
+            AgentEvent::Antigravity(AntigravityEvent::Session(id)) => {
+                conversation.agent_session_id = Some(id.clone());
+                self.store
+                    .set_conversation_agent_session(conversation.db_id, &id);
+            }
             AgentEvent::Claude(ClaudeEvent::Approval(request))
-            | AgentEvent::Pi(PiEvent::Approval(request)) => {
+            | AgentEvent::Pi(PiEvent::Approval(request))
+            | AgentEvent::Antigravity(AntigravityEvent::Approval(request)) => {
                 conversation.approvals.push(request);
                 conversation.autoscroll_to_end();
             }
-            AgentEvent::Claude(ClaudeEvent::TurnDone) | AgentEvent::Pi(PiEvent::TurnDone) => {
+            AgentEvent::Claude(ClaudeEvent::TurnDone)
+            | AgentEvent::Pi(PiEvent::TurnDone)
+            | AgentEvent::Antigravity(AntigravityEvent::TurnDone) => {
                 Self::finalize_blocks(conversation, &self.store);
                 conversation.blocks = None;
                 conversation.approvals.clear();
                 conversation.autoscroll_to_end();
             }
             AgentEvent::Claude(ClaudeEvent::Failed(message))
-            | AgentEvent::Pi(PiEvent::Failed(message)) => {
+            | AgentEvent::Pi(PiEvent::Failed(message))
+            | AgentEvent::Antigravity(AntigravityEvent::Failed(message)) => {
                 Self::finalize_blocks(conversation, &self.store);
                 conversation.blocks = None;
                 conversation.approvals.clear();
@@ -1637,7 +1726,7 @@ impl Workspace {
             AgentKind::Claude => {
                 let model = match &conversation.model {
                     AgentModel::Claude { model, .. } => model.clone(),
-                    AgentModel::Pi { .. } => ClaudeModel::Sonnet,
+                    _ => ClaudeModel::Sonnet,
                 };
                 let (session, rx) = ClaudeSession::start(
                     &path,
@@ -1656,7 +1745,7 @@ impl Workspace {
                         model,
                         thinking,
                     } => (Some(provider.clone()), Some(model.clone()), *thinking),
-                    AgentModel::Claude { .. } => (None, None, ThinkingEffort::Off),
+                    _ => (None, None, ThinkingEffort::Off),
                 };
                 let (session, rx) = PiSession::start(
                     &path,
@@ -1667,6 +1756,23 @@ impl Workspace {
                     conversation.permissions,
                 );
                 (Backend::Pi(session), AgentStream::Pi(rx))
+            }
+            AgentKind::Antigravity => {
+                // Antigravity assigns its own session id: the stored one,
+                // when there is one, is what the start resumes; `session_id`
+                // and `resume` above are Claude's and pi's business.
+                let model = match &conversation.model {
+                    AgentModel::Antigravity { model, .. } => Some(model.clone()),
+                    _ => None,
+                };
+                let (session, rx) = AntigravitySession::start(
+                    &path,
+                    model.as_ref().map(SharedString::as_str),
+                    agy_thinking_level(conversation.model.thinking()),
+                    conversation.agent_session_id.as_deref(),
+                    conversation.permissions,
+                );
+                (Backend::Antigravity(session), AgentStream::Antigravity(rx))
             }
         };
         conversation.agent = Some(started.clone());
@@ -1752,15 +1858,21 @@ impl Workspace {
         // The session starts in the worktree that now exists, and every
         // prompt that waited for it is sent in order.
         let prompts = std::mem::take(&mut conversation.queued_prompts);
-        let (session_id, resume) = conversation
-            .agent_session_id
-            .as_deref()
-            .and_then(|id| Uuid::parse_str(id).ok().map(|id| (id, true)))
-            .unwrap_or_else(|| (Uuid::new_v4(), false));
-        let session_id_text = session_id.to_string();
-        conversation.agent_session_id = Some(session_id_text.clone());
-        self.store
-            .set_conversation_agent_session(start.db_id, &session_id_text);
+        let (session_id, resume) = match conversation.agent_kind {
+            AgentKind::Antigravity => (Uuid::new_v4(), conversation.agent_session_id.is_some()),
+            _ => {
+                let (session_id, resume) = conversation
+                    .agent_session_id
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok().map(|id| (id, true)))
+                    .unwrap_or_else(|| (Uuid::new_v4(), false));
+                let session_id_text = session_id.to_string();
+                conversation.agent_session_id = Some(session_id_text.clone());
+                self.store
+                    .set_conversation_agent_session(start.db_id, &session_id_text);
+                (session_id, resume)
+            }
+        };
         let (backend, stream) =
             Self::start_agent(conversation, &start.project_path, session_id, resume);
         cx.notify();
@@ -1977,6 +2089,7 @@ impl Workspace {
             .update(cx, |search, cx| search.set_value(String::new(), cx));
         self.modal_scroll.set_offset(point(px(0.), px(0.)));
         self.ensure_pi_models_loaded(window, cx);
+        self.ensure_agy_models_loaded(window, cx);
         let focus = self.search.focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
@@ -2362,12 +2475,12 @@ impl Workspace {
             return;
         }
         let thinking = conversation.model.thinking();
-        let model = match (&choice.claude, &choice.pi) {
-            (Some(model), _) => AgentModel::Claude {
+        let model = match (&choice.claude, &choice.pi, &choice.agy) {
+            (Some(model), _, _) => AgentModel::Claude {
                 model: model.clone(),
                 thinking,
             },
-            (None, Some((provider, model, reasoning))) => AgentModel::Pi {
+            (None, Some((provider, model, reasoning)), _) => AgentModel::Pi {
                 provider: provider.clone(),
                 model: model.clone(),
                 // A model that cannot reason has nothing to think about.
@@ -2377,7 +2490,11 @@ impl Workspace {
                     ThinkingEffort::Off
                 },
             },
-            (None, None) => return,
+            (None, None, Some(model)) => AgentModel::Antigravity {
+                model: model.clone(),
+                thinking,
+            },
+            (None, None, None) => return,
         };
         let conversation =
             &mut self.projects[selection.project].conversations[selection.conversation];
@@ -2425,8 +2542,15 @@ impl Workspace {
         match state {
             RailState::Loading => return,
             RailState::Failed => {
-                self.pi_models = PiModelsState::NotLoaded;
-                self.ensure_pi_models_loaded(window, cx);
+                // The rails are ordered Claude, Antigravity, then pi's
+                // providers, so index 1 is the one to retry.
+                if ix == 1 {
+                    self.agy_models = AntigravityModelsState::NotLoaded;
+                    self.ensure_agy_models_loaded(window, cx);
+                } else {
+                    self.pi_models = PiModelsState::NotLoaded;
+                    self.ensure_pi_models_loaded(window, cx);
+                }
                 return;
             }
             RailState::Ready => {}
@@ -2446,13 +2570,24 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The picker's provider rail: Claude first, then pi's providers as the
-    /// catalog loads; a placeholder stands in while it is missing.
+    /// The picker's provider rail: Claude first, then Antigravity, then
+    /// pi's providers as the catalogs load; a placeholder stands in while
+    /// one is missing.
     fn modal_rails(&self) -> Vec<ModalRail> {
-        let mut rails = vec![ModalRail {
-            label: "Claude".into(),
-            state: RailState::Ready,
-        }];
+        let mut rails = vec![
+            ModalRail {
+                label: "Claude".into(),
+                state: RailState::Ready,
+            },
+            ModalRail {
+                label: "Antigravity".into(),
+                state: match &self.agy_models {
+                    AntigravityModelsState::Loaded(_) => RailState::Ready,
+                    AntigravityModelsState::Failed(_) => RailState::Failed,
+                    _ => RailState::Loading,
+                },
+            },
+        ];
         match &self.pi_models {
             PiModelsState::Loaded(models) => {
                 rails.extend(self.pi_providers_from(models).into_iter().map(|provider| {
@@ -2479,6 +2614,12 @@ impl Workspace {
         &self.pi_models
     }
 
+    /// Antigravity's model catalog state, read by the settings window's
+    /// model list.
+    pub(crate) fn agy_models(&self) -> &AntigravityModelsState {
+        &self.agy_models
+    }
+
     fn pi_providers(&self) -> Vec<SharedString> {
         match &self.pi_models {
             PiModelsState::Loaded(models) => self.pi_providers_from(models),
@@ -2497,17 +2638,18 @@ impl Workspace {
         providers
     }
 
-    /// The rail index the picker opens on: the provider serving the
+    /// The rail index the picker opens on: the catalog serving the
     /// conversation's current model.
     fn modal_rail_for(&self, conversation: &Conversation, rails: &[ModalRail]) -> usize {
         match &conversation.model {
             AgentModel::Claude { .. } => 0,
+            AgentModel::Antigravity { .. } => 1,
             AgentModel::Pi { provider, .. } => {
                 let providers = self.pi_providers();
                 providers
                     .iter()
                     .position(|known| known == provider)
-                    .map_or(0, |ix| ix + 1)
+                    .map_or(0, |ix| ix + 2)
             }
         }
         .min(rails.len().saturating_sub(1))
@@ -2533,7 +2675,7 @@ impl Workspace {
             for model in Self::claude_model_choices() {
                 let selected = match &conversation.model {
                     AgentModel::Claude { model: current, .. } => *current == model,
-                    AgentModel::Pi { .. } => false,
+                    _ => false,
                 };
                 if !selected
                     && !query.is_empty()
@@ -2546,6 +2688,7 @@ impl Workspace {
                     agent: AgentKind::Claude,
                     claude: Some(model.clone()),
                     pi: None,
+                    agy: None,
                     row: ModalModelRow {
                         name: model.display_name().into(),
                         detail: None,
@@ -2553,9 +2696,45 @@ impl Workspace {
                     },
                 });
             }
+        } else if rail_ix == 1 {
+            if let AntigravityModelsState::Loaded(models) = &self.agy_models {
+                for model in models {
+                    let selected = match &conversation.model {
+                        AgentModel::Antigravity { model: current, .. } => {
+                            current.as_str() == model.id.as_str()
+                        }
+                        _ => false,
+                    };
+                    if !selected
+                        && !query.is_empty()
+                        && !model.name.to_lowercase().contains(&query)
+                        && !model.id.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let name = if model.name.trim().is_empty() {
+                        SharedString::from(model.id.clone())
+                    } else {
+                        model.name.clone().into()
+                    };
+                    let detail = (model.name.trim() != model.id.as_str())
+                        .then(|| SharedString::from(model.id.clone()));
+                    choices.push(ModalChoice {
+                        agent: AgentKind::Antigravity,
+                        claude: None,
+                        pi: None,
+                        agy: Some(SharedString::from(model.id.clone())),
+                        row: ModalModelRow {
+                            name,
+                            detail,
+                            selected,
+                        },
+                    });
+                }
+            }
         } else {
             let providers = self.pi_providers();
-            let Some(provider) = providers.get(rail_ix - 1) else {
+            let Some(provider) = providers.get(rail_ix - 2) else {
                 return Vec::new();
             };
             if let PiModelsState::Loaded(models) = &self.pi_models {
@@ -2571,7 +2750,7 @@ impl Workspace {
                         } => {
                             p.as_str() == model.provider.as_str() && m.as_str() == model.id.as_str()
                         }
-                        AgentModel::Claude { .. } => false,
+                        _ => false,
                     };
                     if !selected
                         && !query.is_empty()
@@ -2595,6 +2774,7 @@ impl Workspace {
                             SharedString::from(model.id.clone()),
                             model.reasoning,
                         )),
+                        agy: None,
                         row: ModalModelRow {
                             name,
                             detail,
@@ -2613,6 +2793,7 @@ impl Workspace {
         let current = conversation.model.thinking();
         let reasoning = match &conversation.model {
             AgentModel::Claude { .. } => true,
+            AgentModel::Antigravity { .. } => true,
             AgentModel::Pi {
                 provider, model, ..
             } => self.pi_reasoning(provider, model),
@@ -2650,11 +2831,19 @@ impl Workspace {
         let highlight = self.modal_highlight.min(choices.len().saturating_sub(1));
         let notice = match rails.get(active_rail).map(|rail| rail.state) {
             Some(RailState::Loading) => Some(SharedString::from("Loading models…")),
-            Some(RailState::Failed) => match &self.pi_models {
-                PiModelsState::Failed(err) => Some(SharedString::from(format!(
-                    "Couldn't load pi's models: {err}"
-                ))),
-                _ => Some(SharedString::from("Couldn't load pi's models.")),
+            Some(RailState::Failed) => match active_rail {
+                1 => match &self.agy_models {
+                    AntigravityModelsState::Failed(err) => Some(SharedString::from(format!(
+                        "Couldn't load Antigravity's models: {err}"
+                    ))),
+                    _ => Some(SharedString::from("Couldn't load Antigravity's models.")),
+                },
+                _ => match &self.pi_models {
+                    PiModelsState::Failed(err) => Some(SharedString::from(format!(
+                        "Couldn't load pi's models: {err}"
+                    ))),
+                    _ => Some(SharedString::from("Couldn't load pi's models.")),
+                },
             },
             _ => None,
         };
@@ -2674,7 +2863,11 @@ impl Workspace {
     /// Fills pi's model catalog once, on a background task, the first time
     /// the model picker needs it.
     pub(crate) fn ensure_pi_models_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.pi_models, PiModelsState::NotLoaded) {
+        // A failed fill is retryable, so the retry control can re-enter here.
+        if !matches!(
+            self.pi_models,
+            PiModelsState::NotLoaded | PiModelsState::Failed(_)
+        ) {
             return;
         }
         self.pi_models = PiModelsState::Loading;
@@ -2689,6 +2882,46 @@ impl Workspace {
                 this.pi_models = state;
                 // A pi conversation that opened while the catalog was still
                 // loading lands on its provider's rail once it arrives.
+                if this.modal_open && this.modal_rail == 0 {
+                    let rail = this
+                        .selected_conversation()
+                        .map(|conversation| this.modal_rail_for(conversation, &this.modal_rails()))
+                        .unwrap_or(0);
+                    if rail != 0 {
+                        this.modal_rail = rail;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fills Antigravity's model catalog on a background task, the first time
+    /// the model picker or the settings window needs it. A failed fill is
+    /// retried on the next need, so the retry control can re-enter here.
+    pub(crate) fn ensure_agy_models_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.agy_models,
+            AntigravityModelsState::NotLoaded | AntigravityModelsState::Failed(_)
+        ) {
+            return;
+        }
+        self.agy_models = AntigravityModelsState::Loading;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut results = antigravity::list_models();
+            let state = match results.recv().await {
+                Some(Ok(models)) => AntigravityModelsState::Loaded(models),
+                Some(Err(err)) => AntigravityModelsState::Failed(err),
+                None => AntigravityModelsState::Failed(
+                    "Antigravity stopped answering while listing models".into(),
+                ),
+            };
+            this.update(cx, |this, cx| {
+                this.agy_models = state;
+                // An Antigravity conversation that opened while the catalog
+                // was still loading lands on its rail once it arrives.
                 if this.modal_open && this.modal_rail == 0 {
                     let rail = this
                         .selected_conversation()
@@ -3539,6 +3772,7 @@ impl Workspace {
                 .text_color(match conversation.agent_kind {
                     AgentKind::Claude => rgb(0x89b4fa),
                     AgentKind::Pi => rgb(0xa6e3a1),
+                    AgentKind::Antigravity => rgb(0xfab387),
                 })
                 .bg(rgb(0x181825))
                 .child(format!("{} · {}", conversation.agent_kind.label(), model))
