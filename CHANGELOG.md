@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/zikasak/multicoder/compare/v0.14.0...v0.15.0) (2026-12-21)
+
+
+### Features
+
+* **settings:** group model selector by provider ([#56](https://github.com/zikasak/multicoder/issues/56)) ([6e7600b](https://github.com/zikasak/multicoder/commit/6e7600bae0209bf7dd7aea24c4ec037b3ace8ba3))
+
 ## [0.14.0](https://github.com/zikasak/multicoder/compare/v0.13.0...v0.14.0) (2026-12-19)
 
 
