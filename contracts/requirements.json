@@ -1,0 +1,339 @@
+[
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "Choosing the sidebar's open action prompts for a directory and adds it to the sidebar with a new untitled conversation; choosing a folder that is already open expands it and selects a conversation instead of adding it twice.",
+    "id": "FR-1",
+    "priority": "must",
+    "title": "Open a project folder"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "A conversation created in a project copies the workspace defaults — agent, model, thinking level, permission mode, worktree choice and worktree branch prefix — and keeps its own choices from then on.",
+    "id": "FR-2",
+    "priority": "must",
+    "title": "New conversation copies the defaults"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "The first submitted prompt names the conversation after its first line, cut to 60 characters with a trailing ellipsis when longer, and the prompt's model selector stops being openable because the conversation has started.",
+    "id": "FR-3",
+    "priority": "must",
+    "title": "First prompt titles and fixes the conversation"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "Submitting a prompt appends it to the conversation as a user text block and stores it; a prompt that is empty or only whitespace is ignored.",
+    "id": "FR-4",
+    "priority": "must",
+    "title": "Submitting a prompt appends and persists it"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "Reply text, thinking blocks, tool calls and tool results fold into the conversation's blocks in the order the agent produced them, and a tool result is matched to its call by id and marked as an error when the call failed.",
+    "id": "FR-5",
+    "priority": "must",
+    "title": "Agent blocks keep the order produced"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "A streaming turn keeps pulling the conversation view to the bottom only while the view is at or within half a pixel of the end; a scrolled-up view is left where the user put it.",
+    "id": "FR-6",
+    "priority": "should",
+    "title": "Streaming turn follows the scroll"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "The sidebar context menu's Delete on a conversation asks a warning confirmation stating that deletion is not reversible; confirming forgets the conversation, stops its agent session and removes its worktree.",
+    "id": "FR-7",
+    "priority": "must",
+    "title": "Delete a conversation"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "Deleting a project from the context menu confirms first, then forgets the project and all its conversations and removes their worktrees, while leaving the project folder on disk.",
+    "id": "FR-8",
+    "priority": "must",
+    "title": "Delete a project"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "A conversation that has not started can be switched between the project folder and a new worktree; switching away before its first prompt only clears the pending choice, and the choice is fixed once the conversation has started.",
+    "id": "FR-9",
+    "priority": "should",
+    "title": "Pending worktree choice"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "cmd-c, or the context menu's Copy item, copies the conversation's selected text, resolving a selection that spans blocks in document order.",
+    "id": "FR-10",
+    "priority": "should",
+    "title": "Copy the conversation selection"
+  },
+  {
+    "category": "functional",
+    "component": "Workspace UI",
+    "description": "An approval or question an agent raises appears in the conversation and is answered by the user; a skipped question is answered back to the agent as a denial or cancellation on every backend, and a request whose answer never arrives - the conversation went away - reads as a skip.",
+    "id": "FR-11",
+    "priority": "should",
+    "title": "Approvals and questions surface in the conversation"
+  },
+  {
+    "category": "functional",
+    "component": "Git worktree management",
+    "description": "The first prompt of a conversation that wants a worktree runs `git worktree add` on a background thread, checking the project out under `~/.multicoder/worktrees/<project>/<branch>` on a generated branch named `<prefix>/<16 random letters and digits>` before the agent session starts there.",
+    "id": "FR-12",
+    "priority": "must",
+    "title": "First prompt checks out the worktree"
+  },
+  {
+    "category": "functional",
+    "component": "Git worktree management",
+    "description": "Prompts that arrive while a worktree is being checked out queue up and are sent in order once the session starts; a failed check-out is shown in the conversation, starts no session, and the next prompt retries it.",
+    "id": "FR-13",
+    "priority": "must",
+    "title": "Prompts queue behind the check-out"
+  },
+  {
+    "category": "functional",
+    "component": "Git worktree management",
+    "description": "Before a check-out, origin is fetched and a named source branch is fast-forwarded to its remote copy; when the branch is checked out somewhere the fast-forward cannot reach, the cut comes from the remote-tracking ref instead. The source is origin's default branch by default, or the current checkout, or a named branch.",
+    "id": "FR-14",
+    "priority": "should",
+    "title": "Worktree source is brought up to date"
+  },
+  {
+    "category": "functional",
+    "component": "Git worktree management",
+    "description": "Removing a worktree runs `git worktree remove --force` on a background thread and only ever removes a folder strictly inside `~/.multicoder/worktrees`; a folder that is or contains an open project folder, or holds its own `.git` directory, is left alone.",
+    "id": "FR-15",
+    "priority": "must",
+    "title": "Worktree removal is confined to the app's root"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "A session spawns its CLI on the conversation's first prompt and reuses the process for later prompts, so the CLI's history carries over; dropping the conversation ends the session and its process. On a conversation that wants a worktree the spawn follows a successful check-out: a failed check-out spawns nothing and the next prompt retries it.",
+    "id": "FR-16",
+    "priority": "must",
+    "title": "Session is lazily started and reused"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "A start resumes the stored CLI session id, so the agent keeps the conversation's history after a restart; a start that fails to resume reports the error and the next prompt begins a fresh session under a new id.",
+    "id": "FR-17",
+    "priority": "must",
+    "title": "Session resumes by id"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "Claude tool calls are decided by the conversation's permission mode alone through a PreToolUse hook: reads run unasked, Allow edits additionally lets edits inside the conversation's working directory through, and Full access lets every call through; the CLI is only asked when the verdict is ask, and deny rules still apply.",
+    "id": "FR-18",
+    "priority": "must",
+    "title": "Claude verdict decides approvals"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "The AskUserQuestion tool raises its request in every permission mode and is passed to the user as a question; answering it keys the user's picks back onto the agent's questions.",
+    "id": "FR-19",
+    "priority": "should",
+    "title": "Claude question events"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "Every pi session loads the app's permission extension written to ~/.multicoder/pi/ with the conversation's mode in MULTICODER_PERMISSIONS: read tools, codemode and ask_user pass unasked, Allow edits also lets edit and write through, and everything else the mode does not allow asks through the user before it runs.",
+    "id": "FR-20",
+    "priority": "should",
+    "title": "Pi permission gate extension"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "The extension registers an ask_user tool that opens a select or input dialog, which the app shows as a question and answers with the user's pick as the extension_ui_response; a skip makes the app answer that dialog cancelled, which the extension turns into an error tool result for the agent.",
+    "id": "FR-21",
+    "priority": "should",
+    "title": "Pi ask_user tool"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "A conversation's permission mode maps onto the agent's execution mode at every start - Supervised to default, Allow edits to accept-edits - and Full access starts the process with the skip-permissions flag; a mode change respawns the CLI after the current turn.",
+    "id": "FR-22",
+    "priority": "should",
+    "title": "Antigravity mode mapping"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "A start resumes the stored id with session/load, or begins a fresh session with session/new and reports the id the agent assigned so the conversation stores it; a stored id the agent no longer knows falls back to a fresh session.",
+    "id": "FR-23",
+    "priority": "should",
+    "title": "Antigravity assigns its session id"
+  },
+  {
+    "category": "functional",
+    "component": "Agent backends",
+    "description": "pi's and Antigravity's model catalogs are fetched from their CLIs by short-lived probe sessions run in an empty probe directory, never in the user's home folder; no model list is hardcoded, and a failed fetch is reported for retry.",
+    "id": "FR-24",
+    "priority": "should",
+    "title": "Model catalogs come from the CLIs"
+  },
+  {
+    "category": "functional",
+    "component": "Permission and question model",
+    "description": "A conversation runs in one of Supervised, Allow edits or Full access; reads never need approval, an unknown stored value reads as Supervised - the most restrictive mode and the built-in default - and an approval shows a summary of the call's input cut to 2000 characters.",
+    "id": "FR-25",
+    "priority": "must",
+    "title": "Three permission modes"
+  },
+  {
+    "category": "functional",
+    "component": "Store",
+    "description": "Projects, conversations, their message blocks, titles, agent and model, permission mode, worktree choice, CLI session ids and sidebar expansion are written to `~/.multicoder/multicoder.db` as they happen and loaded back on startup, so a restart restores the workspace.",
+    "id": "FR-26",
+    "priority": "must",
+    "title": "State is persisted and restored"
+  },
+  {
+    "category": "functional",
+    "component": "Store",
+    "description": "Each block of a turn — reply text, a thinking block, a tool call — is stored as its own row with its kind, and loads back in the order the agent produced it.",
+    "id": "FR-27",
+    "priority": "should",
+    "title": "Turn blocks persist one row each"
+  },
+  {
+    "category": "functional",
+    "component": "Store",
+    "description": "When the database cannot be opened or written, loads come back empty and writes are logged and skipped, so the app still runs without persistence.",
+    "id": "FR-28",
+    "priority": "should",
+    "title": "A disabled store degrades quietly"
+  },
+  {
+    "category": "functional",
+    "component": "Store",
+    "description": "The database is migrated through each schema version up to the one this build writes, and a stored value the build does not know reads as the built-in default instead of failing the load: Supervised for a permission mode (which is also the most restrictive mode), off for a thinking level, and origin's default branch for a worktree source.",
+    "id": "FR-29",
+    "priority": "should",
+    "title": "Schema migration"
+  },
+  {
+    "category": "functional",
+    "component": "Settings window",
+    "description": "Every control in the settings window edits the workspace's defaults through an entity handle, applies immediately, is written to the store's single defaults row, and is picked up by the next conversation created; an existing conversation keeps its own choices.",
+    "id": "FR-30",
+    "priority": "must",
+    "title": "Settings apply at once"
+  },
+  {
+    "category": "functional",
+    "component": "Settings window",
+    "description": "Opening settings from the sidebar row or cmd-, opens the settings window, or brings the already open one to the front instead of opening a second.",
+    "id": "FR-31",
+    "priority": "should",
+    "title": "One settings window"
+  },
+  {
+    "category": "functional",
+    "component": "Settings window",
+    "description": "The prefix new worktree branches are named under defaults to `multiCoder` and a blank value falls back to that default; the prefix is kept to what fits a filesystem's ref name and repaired where git would reject a component.",
+    "id": "FR-32",
+    "priority": "should",
+    "title": "Default branch prefix"
+  },
+  {
+    "category": "functional",
+    "component": "Updater",
+    "description": "Checking for updates fetches the repository's newest published release and compares its tag with the compiled-in version; no published release, or a tag that is not newer, reports the build as up to date.",
+    "id": "FR-33",
+    "priority": "must",
+    "title": "Update check compares versions"
+  },
+  {
+    "category": "functional",
+    "component": "Updater",
+    "description": "Installing downloads the platform's release asset, verifies its SHA-256 against the release's SHA256SUMS.txt, and only then swaps it in for the running installation, keeping a `.old` backup that the next launch removes; the app then restarts onto the new version.",
+    "id": "FR-34",
+    "priority": "must",
+    "title": "Install verifies before swapping"
+  },
+  {
+    "category": "functional",
+    "component": "Updater",
+    "description": "The sidebar's update controls are hidden when the build runs outside an installed bundle, because there is no installation to replace, and a failed check or install leaves the running version untouched and offers a retry.",
+    "id": "FR-35",
+    "priority": "should",
+    "title": "Update controls hidden outside a bundle"
+  },
+  {
+    "category": "functional",
+    "component": "Prompt text area",
+    "description": "The prompt supports typing including IME composition, newlines, soft wrapping, cursor-following scrolling, cursor movement in all four directions, shift and mouse selection, and clipboard cut, copy and paste, with a grapheme-aware cursor and UTF-8/UTF-16 offset conversion.",
+    "id": "FR-36",
+    "priority": "must",
+    "title": "Prompt editing"
+  },
+  {
+    "category": "functional",
+    "component": "Prompt text area",
+    "description": "Before a conversation starts, its prompt's selector chip opens a modal with a provider rail, a model list and thinking levels; search filters the list and Enter, Up, Down and Escape are handled by the modal rather than the search field.",
+    "id": "FR-37",
+    "priority": "should",
+    "title": "Model picker modal"
+  },
+  {
+    "category": "functional",
+    "component": "Mention picker",
+    "description": "Typing `@` at a word boundary in the prompt opens a picker over the conversation's folder, ranked by case-insensitive subsequence matches, and the picked path lands in the prompt as plain text; the listing skips dotfiles and dependency or build folders and is bounded by file count, depth and rows.",
+    "id": "FR-38",
+    "priority": "should",
+    "title": "File mentions"
+  },
+  {
+    "category": "functional",
+    "component": "Markdown renderer",
+    "description": "Agent reply text is parsed as markdown and rendered as styled blocks — headings, lists, fenced code, tables and inline styles — tolerating half-written syntax, with text selectable and link ranges opening in the browser.",
+    "id": "FR-39",
+    "priority": "should",
+    "title": "Replies render as markdown"
+  },
+  {
+    "category": "functional",
+    "component": "Application entry",
+    "description": "Before any thread is spawned, the app extends its environment's PATH with the login shell's PATH and the common install directories, so a GUI launch finds `claude`, `pi`, `node` and `agy`.",
+    "id": "FR-40",
+    "priority": "should",
+    "title": "Login shell PATH"
+  },
+  {
+    "category": "functional",
+    "component": "Application entry",
+    "description": "cmd-q quits, cmd-, opens the settings window, Enter answers the pending question in the question card, and cmd-c copies the conversation's selection when the prompt has none.",
+    "id": "FR-41",
+    "priority": "should",
+    "title": "Keyboard entry points"
+  },
+  {
+    "category": "non_functional",
+    "component": "Agent backends",
+    "description": "CLI and tokio work never runs on the GPUI main thread: each backend's session task runs on its own tokio worker thread and reaches the UI only through a channel the UI task awaits.",
+    "id": "NFR-1",
+    "priority": "must",
+    "rationale": "The backends are driven from GPUI tasks, which poll on the main thread; blocking there would stall rendering.",
+    "title": "No CLI work on the UI thread"
+  }
+]

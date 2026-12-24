@@ -1,0 +1,12 @@
+surfaces:
+  app:
+    kind: command
+    description: 'The MultiCoder desktop app: a native GPUI desktop application (binary-only
+      Rust crate) that opens a single workspace window, drives Claude Code / pi /
+      Antigravity agent CLIs, and persists state to SQLite at ~/.multicoder/multicoder.db.
+      Tests drive the built binary headlessly under Xvfb with lavapipe software Vulkan.'
+    runner: .sdlc/runners/app/Dockerfile
+    run: .sdlc/runners/app/run-tests.sh
+    tests_dir: tests/app
+    test_glob: tests/app/**/*.sh
+    authoring: .sdlc/runners/app/AUTHORING.md
